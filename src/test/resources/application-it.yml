@@ -1,0 +1,24 @@
+# Integration tests run against the database from SAFEFARE_DB_* inside a transaction that is
+# rolled back after each test. They never migrate, clean or delete existing data.
+spring:
+  flyway:
+    enabled: false
+fleet:
+  security:
+    # Test-only signing key (not used anywhere else).
+    jwt-secret: dGVzdC1vbmx5LWp3dC1zZWNyZXQtZm9yLWludGVncmF0aW9uLXRlc3RzLTEyMzQ1Njc4OTA=
+    bcrypt-strength: 4
+  bootstrap:
+    enabled: false
+  vendor:
+    # Fixtures are written in UTC; the zone conversion is covered by VendorSupportTest.
+    time-zone: UTC
+  polling:
+    # Polling writes outside the rolled-back test transaction.
+    enabled: false
+  passenger-count:
+    # The background stop-visit run would write outside the rolled-back test transaction.
+    enabled: false
+logging:
+  level:
+    com.safefare.fleet.vendor.VendorFirst: OFF

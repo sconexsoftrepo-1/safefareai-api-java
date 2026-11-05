@@ -1,0 +1,15 @@
+target/
+.idea/workspace.xml
+*.iml
+
+# Secrets and local environment
+deploy/server.env
+.env
+.env.*
+!deploy/server.env.example
+
+# Contains a hardcoded password; never commit
+V0__reset_database.sql
+
+# Local inspection output
+inspect*.txt

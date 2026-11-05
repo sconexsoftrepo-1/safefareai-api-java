@@ -1,0 +1,180 @@
+# All secrets and connection details come from environment variables.
+# The schema is managed by Flyway (explicit runs by default); Hibernate only validates it.
+spring:
+  application:
+    name: fleet-bff
+  servlet:
+    multipart:
+      # Custom voice upload (WAV, vendor 9.1).
+      max-file-size: 10MB
+      max-request-size: 11MB
+  datasource:
+    url: jdbc:sqlserver://${SAFEFARE_DB_HOST}:${SAFEFARE_DB_PORT:1433};databaseName=${SAFEFARE_DB_NAME};encrypt=true;trustServerCertificate=${SAFEFARE_DB_TRUST_SERVER_CERT:true};sendStringParametersAsUnicode=false;applicationName=fleet-bff
+    username: ${SAFEFARE_DB_USERNAME}
+    password: ${SAFEFARE_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: ${SAFEFARE_DB_POOL_MAX:10}
+  flyway:
+    # Off by default: migrate as a separate, explicit step (mvnw -Pflyway flyway:migrate).
+    enabled: ${SAFEFARE_FLYWAY_ON_STARTUP:false}
+    locations: ${SAFEFARE_FLYWAY_LOCATIONS:classpath:db/migration}
+    default-schema: dbo
+    schemas: dbo
+    create-schemas: false
+    clean-disabled: true
+    baseline-on-migrate: false
+    validate-on-migrate: true
+    out-of-order: false
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        default_schema: dbo
+        jdbc:
+          time_zone: UTC
+        # Map java.time.Instant to datetime2 (not datetimeoffset).
+        type:
+          preferred_instant_jdbc_type: TIMESTAMP
+  sql:
+    init:
+      mode: never
+  task:
+    scheduling:
+      # One thread per scheduled job (realtime, alarm, video export, trip, stop visit), so a slow one never delays
+      # the 5-second alarm poll.
+      pool:
+        size: 5
+
+springdoc:
+  api-docs:
+    enabled: ${FLEET_SWAGGER_ENABLED:true}
+  swagger-ui:
+    enabled: ${FLEET_SWAGGER_ENABLED:true}
+
+server:
+  port: ${SERVER_PORT:9096}
+  # Honour X-Forwarded-* from a reverse proxy (correct host/https in Swagger "Try it out").
+  forward-headers-strategy: framework
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+
+fleet:
+  security:
+    # Base64 encoded, at least 32 bytes. Example to generate: openssl rand -base64 48
+    jwt-secret: ${FLEET_JWT_SECRET:}
+    issuer: safefare-fleet-bff
+    access-token-ttl: 15m
+    refresh-token-ttl: 14d
+    bcrypt-strength: 12
+    max-failed-logins: 5
+    lock-duration: 15m
+    # Effective permissions are read from the database on each request and cached this long per user and per
+    # (tenant, role). Changes made through the API apply at once on this instance, on other instances within this TTL.
+    permission-cache-ttl: ${FLEET_PERMISSION_CACHE_TTL:30s}
+  cors:
+    # Comma separated list of allowed frontend origins; empty disables CORS.
+    allowed-origins: ${FLEET_CORS_ORIGINS:}
+  bootstrap:
+    # One-time first-admin provisioning; see README. Never enable permanently.
+    enabled: ${FLEET_BOOTSTRAP_ENABLED:false}
+    tenant-code: ${FLEET_BOOTSTRAP_TENANT_CODE:SAFEFARE}
+    tenant-name: ${FLEET_BOOTSTRAP_TENANT_NAME:SafeFare Platform}
+    role-code: ${FLEET_BOOTSTRAP_ROLE:ADMIN}
+    email: ${FLEET_BOOTSTRAP_EMAIL:}
+    password: ${FLEET_BOOTSTRAP_PASSWORD:}
+    # One-time: set the password of the Safe-Fare Admin (platform user created by V10 without a password).
+    platform-admin:
+      enabled: ${FLEET_BOOTSTRAP_PLATFORM_ADMIN_ENABLED:false}
+      email: ${FLEET_BOOTSTRAP_PLATFORM_ADMIN_EMAIL:}
+      password: ${FLEET_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD:}
+  vendor:
+    # GPSTrackTech. Credentials are per tenant (vendor_accounts.secret_ref = "env:VARIABLE_NAME").
+    enabled: ${FLEET_VENDOR_ENABLED:true}
+    api-version: "1.0"
+    language: en
+    # Added to the attachment paths the vendor sends (/workoss/adas/...) in alarm and alert responses.
+    media-base-url: ${FLEET_VENDOR_MEDIA_BASE_URL:https://y.gpstracktech.com}
+    connect-timeout: 5s
+    read-timeout: 15s
+    # The PDF says UTC. Live realtime (3.1) devTime and track (3.2) times on 2026-10-31 were IST (UTC+5:30), the
+    # account's zone; an earlier check (2026-10-26, 4.7 createTime) looked like UTC+8. "yyyy-MM-dd HH:mm:ss".
+    time-zone: ${FLEET_VENDOR_TIME_ZONE:Asia/Kolkata}
+    realtime-batch-size: 100
+    max-track-range: 7d
+    max-query-devices: 100
+  polling:
+    # Background refresh of live state and alarms from the vendor (VendorPoller). With several
+    # application instances, enable it on one only.
+    enabled: ${FLEET_POLLING_ENABLED:true}
+    realtime-interval: ${FLEET_POLLING_REALTIME_INTERVAL:15s}
+    alarm-interval: ${FLEET_POLLING_ALARM_INTERVAL:5s}
+    # Each alarm poll re-reads this window, so alarms the vendor reports late are still picked up.
+    alarm-lookback: ${FLEET_POLLING_ALARM_LOOKBACK:30m}
+    max-alarm-pages: 20
+    # Status of open video exports (vendor 4.5), until READY / FAILED or older than export-max-age.
+    export-interval: ${FLEET_POLLING_EXPORT_INTERVAL:10s}
+    export-max-age: ${FLEET_POLLING_EXPORT_MAX_AGE:24h}
+    max-exports-per-run: 50
+    # Trips built from the vendor track (vendor 3.2), continuing from each device's latest trip.
+    trip-interval: ${FLEET_POLLING_TRIP_INTERVAL:2m}
+    # How far back trips are built for a device without a recent trip (e.g. on first start).
+    trip-lookback: ${FLEET_POLLING_TRIP_LOOKBACK:24h}
+  passenger-count:
+    # Stop arrivals from stored GPS (dbo.device_positions) at the geofences (POINT / AREA) bound to a bus or its
+    # group, with the IR onboard count (dbo.sensor, type 3) written to dbo.stops. Enable on one instance only.
+    enabled: ${FLEET_PASSENGER_COUNT_ENABLED:true}
+    interval: ${FLEET_PASSENGER_COUNT_INTERVAL:60s}
+    # Each run re-evaluates this much GPS history (idempotent, so overlapping windows are safe).
+    lookback: ${FLEET_PASSENGER_COUNT_LOOKBACK:30m}
+    # Entry radius around a POINT stop; AREA stops use their polygon.
+    stop-radius-m: ${FLEET_PASSENGER_COUNT_STOP_RADIUS_M:50}
+    # Hysteresis: the bus has left only when this far outside the entry zone.
+    exit-margin-m: ${FLEET_PASSENGER_COUNT_EXIT_MARGIN_M:30}
+    # A visit counts when the bus stayed inside at least min-dwell, or reported speed <= stop-speed-kmh inside.
+    min-dwell: ${FLEET_PASSENGER_COUNT_MIN_DWELL:20s}
+    stop-speed-kmh: ${FLEET_PASSENGER_COUNT_STOP_SPEED_KMH:5}
+    # GPS silence longer than this ends a visit without an observed exit (positions arrive every ~15 s).
+    max-position-gap: ${FLEET_PASSENGER_COUNT_MAX_POSITION_GAP:3m}
+    # AREA geofences larger than this (diameter) are not stops, e.g. a city boundary.
+    max-stop-size-m: ${FLEET_PASSENGER_COUNT_MAX_STOP_SIZE_M:1000}
+    # Sanity bound for one IR value (in / out / count); larger values are rejected as invalid. Not the bus capacity.
+    max-passengers: ${FLEET_PASSENGER_COUNT_MAX_PASSENGERS:300}
+    # Readings stamped further than this in the future are rejected.
+    max-clock-skew: ${FLEET_PASSENGER_COUNT_MAX_CLOCK_SKEW:5m}
+    # Bus capacity when the bus's vehicle has no passenger_capacity. Exceeding it raises alerts; counts are never capped.
+    default-bus-capacity: ${FLEET_PASSENGER_COUNT_DEFAULT_BUS_CAPACITY:44}
+    # Consecutive stop visits further apart than this belong to different trips (the later trip's start is unknown
+    # unless its BMS stop_sequence is 1).
+    trip-gap: ${FLEET_PASSENGER_COUNT_TRIP_GAP:2h}
+    # Stop visits this far before a requested window are read to find the trip start (cumulative counts mid-trip).
+    trip-lookback: ${FLEET_PASSENGER_COUNT_TRIP_LOOKBACK:12h}
+    # A sensor-vs-BMS difference of at least this many passengers raises a mismatch alert.
+    mismatch-alert-threshold: ${FLEET_PASSENGER_COUNT_MISMATCH_ALERT_THRESHOLD:1}
+  alarm-alerts:
+    # In-app notification (type AI_EVENT or ALARM) when a vendor alarm is stored for the first time.
+    enabled: ${FLEET_ALARM_ALERTS_ENABLED:true}
+    # Role codes of the alarm's tenant that receive the alerts (comma separated in the env variable).
+    roles: ${FLEET_ALARM_ALERTS_ROLES:ADMIN,FLEET OWNER}
+    # Older alarms are stored without a notification (historical reads, restart after an outage).
+    max-age: ${FLEET_ALARM_ALERTS_MAX_AGE:30m}
+  sensor-alerts:
+    # In-app notification (type SENSOR, previous and new value) when a sensor reading differs from the previous one.
+    enabled: ${FLEET_SENSOR_ALERTS_ENABLED:true}
+    # Role codes of the bus's tenant that receive the alerts (comma separated in the env variable).
+    roles: ${FLEET_SENSOR_ALERTS_ROLES:ADMIN,FLEET OWNER}
+    # Sensor types that raise alerts: 1 smoke, 2 ultrasonic, 3 IR, 4 pressure.
+    sensor-types: ${FLEET_SENSOR_ALERTS_SENSOR_TYPES:1,2,3,4}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+
+logging:
+  pattern:
+    level: "%5p [%X{requestId:-}]"
