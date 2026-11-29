@@ -101,9 +101,64 @@ public class AlertService {
         this.audit = audit;
     }
 
+    /** One alarm type in the detection ranking; percent is its share of all detections (1 decimal). */
+    public record RankedType(int rank, int alarmTypeId, String code, String alarmName, String kind, short category,
+                             short defaultSeverity, int detections, double percent, int open, int resolved,
+                             int dismissed, int falsePositives, int severe, int vehicles, int drivers,
+                             Integer avgSpeedKmh, Instant firstDetectedAt, Instant lastDetectedAt) {
+    }
+
+    /** Alert / alarm name with its number of detections. */
+    public record NameCount(String name, int count) {
+    }
+
+    /** Only the names and counts of {@link #ranking}, most detections first. */
+    @Transactional(readOnly = true)
+    public List<NameCount> rankingNames(long tenantId, SearchParams s, boolean includeZero, Integer limit) {
+        return alerts.detectionsByType(tenantId, query(s), includeZero).stream()
+                .limit(limit == null ? Long.MAX_VALUE : limit)
+                .map(t -> new NameCount(t.alarmName(), t.detections())).toList();
+    }
+
+    public record DetectionRanking(Instant from, Instant to, int totalDetections, int typesDetected,
+                                   List<RankedType> items) {
+    }
+
+    /**
+     * Alert types ranked by number of detections, most first, for the same filters as {@link #search} (default last
+     * 7 days, at most 92). includeZero lists the active types without detections at the end; limit keeps the top N.
+     */
+    @Transactional(readOnly = true)
+    public DetectionRanking ranking(long tenantId, SearchParams s, boolean includeZero, Integer limit) {
+        AlertRepository.Query q = query(s);
+        List<AlertRepository.TypeDetections> rows = alerts.detectionsByType(tenantId, q, includeZero);
+        int total = rows.stream().mapToInt(AlertRepository.TypeDetections::detections).sum();
+        List<RankedType> items = new java.util.ArrayList<>();
+        int rank = 0;
+        int previous = -1;
+        for (int i = 0; i < rows.size() && (limit == null || i < limit); i++) {
+            AlertRepository.TypeDetections t = rows.get(i);
+            if (t.detections() != previous) { // equal counts share a rank (1, 2, 2, 4)
+                rank = i + 1;
+                previous = t.detections();
+            }
+            items.add(new RankedType(rank, t.alarmTypeId(), t.code(), t.alarmName(), t.kind(), t.category(),
+                    t.defaultSeverity(), t.detections(),
+                    total == 0 ? 0 : Math.round(t.detections() * 1000.0 / total) / 10.0, t.open(), t.resolved(),
+                    t.dismissed(), t.falsePositives(), t.severe(), t.vehicles(), t.drivers(), t.avgSpeedKmh(),
+                    t.firstDetectedAt(), t.lastDetectedAt()));
+        }
+        return new DetectionRanking(q.from(), q.to(), total, (int) rows.stream().filter(t -> t.detections() > 0).count(),
+                items);
+    }
+
     /** Defaults to the last 7 days; at most 92 days. */
     @Transactional(readOnly = true)
     public Page<AlertRow> search(long tenantId, SearchParams s) {
+        return alerts.search(tenantId, query(s));
+    }
+
+    private AlertRepository.Query query(SearchParams s) {
         TimeRanges.Range range = TimeRanges.of(s.from(), s.to(), DEFAULT_RANGE, MAX_RANGE);
         List<String> statuses = s.openOnly() ? List.copyOf(OPEN) : s.statuses();
         if (statuses != null && statuses.stream().anyMatch(x -> !OPEN.contains(x) && !CLOSED.contains(x))) {
@@ -112,9 +167,9 @@ public class AlertService {
         if (s.kind() != null && !Set.of("AI", "ROUTINE").contains(s.kind())) {
             throw new ApiException(ErrorCode.INVALID_VALUE, "kind must be AI or ROUTINE");
         }
-        return alerts.search(tenantId, new AlertRepository.Query(range.from(), range.to(), statuses, s.severities(),
+        return new AlertRepository.Query(range.from(), range.to(), statuses, s.severities(),
                 s.alarmTypeIds(), s.deviceIds(), s.driverId(), s.assigneeUserId(), s.kind(),
-                s.keyword() == null || s.keyword().isBlank() ? null : s.keyword().trim(), s.pageNumber(), s.pageSize()));
+                s.keyword() == null || s.keyword().isBlank() ? null : s.keyword().trim(), s.pageNumber(), s.pageSize());
     }
 
     @Transactional(readOnly = true)

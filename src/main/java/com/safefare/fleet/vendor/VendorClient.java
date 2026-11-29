@@ -21,8 +21,13 @@ import java.net.URI;
 import java.net.UnknownHostException;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpTimeoutException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * HTTP client for the GPSTrackTech API (API_EN.pdf). Sends the documented common headers
@@ -35,6 +40,16 @@ public class VendorClient {
 
     private static final Logger log = LoggerFactory.getLogger(VendorClient.class);
     private static final int MAX_LOGGED_MESSAGE = 200;
+    /** Vendor 503 message: "Rate limit exceeded. Please retry in 48 seconds." */
+    private static final Pattern RETRY_IN = Pattern.compile("retry in ([0-9]+) second", Pattern.CASE_INSENSITIVE);
+    static final Duration DEFAULT_COOLDOWN = Duration.ofSeconds(60);
+    private static final Duration MAX_COOLDOWN = Duration.ofMinutes(10);
+
+    /**
+     * Tenant + path -> time until which calls are not sent. Calling again while rate limited keeps the vendor's
+     * limit tripped (the 5 s alarm poll did this permanently), so the wait the vendor asks for is honoured.
+     */
+    private final Map<String, Instant> cooldowns = new ConcurrentHashMap<>();
 
     private final RestClient http;
     private final ObjectMapper mapper;
@@ -68,6 +83,15 @@ public class VendorClient {
         if (creds.isEmpty()) {
             return VendorResult.notConfigured();
         }
+        String cooldownKey = tenantId + " " + path;
+        Instant until = cooldowns.get(cooldownKey);
+        if (until != null) {
+            if (Instant.now().isBefore(until)) {
+                log.debug("vendor {} {} skipped: rate limited until {}", method, path, until);
+                return VendorResult.failure(VendorStatus.RATE_LIMITED, null, 503, "Rate limited until " + until, false);
+            }
+            cooldowns.remove(cooldownKey, until);
+        }
         VendorCredentials c = creds.get();
         URI uri = uri(c.baseUrl(), path, query);
         long started = System.nanoTime();
@@ -95,6 +119,11 @@ public class VendorClient {
                 result.vendorCode(), (System.nanoTime() - started) / 1_000_000);
         if (!result.isSuccess() && result.vendorMessage() != null) {
             log.warn("vendor {} {} message: {}", method, path, abbreviate(result.vendorMessage()));
+        }
+        if (result.status() == VendorStatus.RATE_LIMITED) {
+            Duration wait = retryAfter(result.vendorMessage());
+            cooldowns.put(cooldownKey, Instant.now().plus(wait));
+            log.warn("vendor {} {} rate limited for tenant {}: no calls for {} s", method, path, tenantId, wait.toSeconds());
         }
         return result;
     }
@@ -163,6 +192,22 @@ public class VendorClient {
             }
         });
         return b.encode().build().toUri();
+    }
+
+    /** The wait the vendor asks for (plus 1 s), or {@link #DEFAULT_COOLDOWN}; at most 10 minutes. */
+    static Duration retryAfter(String message) {
+        if (message != null) {
+            Matcher m = RETRY_IN.matcher(message);
+            if (m.find()) {
+                try {
+                    Duration d = Duration.ofSeconds(Long.parseLong(m.group(1)) + 1);
+                    return d.compareTo(MAX_COOLDOWN) > 0 ? MAX_COOLDOWN : d;
+                } catch (NumberFormatException e) {
+                    return DEFAULT_COOLDOWN;
+                }
+            }
+        }
+        return DEFAULT_COOLDOWN;
     }
 
     private static String abbreviate(String s) {

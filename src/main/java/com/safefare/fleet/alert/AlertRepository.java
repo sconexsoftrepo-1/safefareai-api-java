@@ -66,7 +66,18 @@ public class AlertRepository {
     }
 
     private Page<AlertRow> search(long tenantId, Query q, boolean safetyOnly) {
-        MapSqlParameterSource p = new MapSqlParameterSource("tenantId", tenantId)
+        MapSqlParameterSource p = filterParams(tenantId, q)
+                .addValue("offset", PageRequests.offset(q.pageNumber(), q.pageSize())).addValue("size", q.pageSize());
+        String where = filterWhere(safetyOnly);
+        Long total = jdbc.queryForObject("SELECT COUNT(*)" + where, p, Long.class);
+        List<AlertRow> rows = jdbc.queryForList(SELECT + where
+                + " ORDER BY a.alarm_time DESC, a.id DESC OFFSET :offset ROWS FETCH NEXT :size ROWS ONLY", p)
+                .stream().map(AlertRepository::row).toList();
+        return PageRequests.page(rows, q.pageNumber(), q.pageSize(), total == null ? 0 : total);
+    }
+
+    private static MapSqlParameterSource filterParams(long tenantId, Query q) {
+        return new MapSqlParameterSource("tenantId", tenantId)
                 .addValue("from", Times.utc(q.from()), Types.TIMESTAMP).addValue("to", Times.utc(q.to()), Types.TIMESTAMP)
                 .addValue("statusAll", isEmpty(q.statuses()), Types.BIT).addValue("statuses", orDummy(q.statuses(), ""))
                 .addValue("severityAll", isEmpty(q.severities()), Types.BIT).addValue("severities", orDummy(q.severities(), (short) -1))
@@ -74,9 +85,12 @@ public class AlertRepository {
                 .addValue("deviceAll", isEmpty(q.deviceIds()), Types.BIT).addValue("devices", orDummy(q.deviceIds(), -1L))
                 .addValue("driverId", q.driverId(), Types.BIGINT).addValue("assignee", q.assigneeUserId(), Types.BIGINT)
                 .addValue("kind", q.kind(), Types.VARCHAR)
-                .addValue("kw", q.keyword() == null ? null : "%" + q.keyword().toLowerCase() + "%", Types.VARCHAR)
-                .addValue("offset", PageRequests.offset(q.pageNumber(), q.pageSize())).addValue("size", q.pageSize());
-        String where = AlertSql.FROM + AlertSql.ASSIGNEE + """
+                .addValue("kw", q.keyword() == null ? null : "%" + q.keyword().toLowerCase() + "%", Types.VARCHAR);
+    }
+
+    /** FROM + WHERE of the alert filters (aliases of {@link AlertSql#FROM} and {@link AlertSql#ASSIGNEE}). */
+    private static String filterWhere(boolean safetyOnly) {
+        return AlertSql.FROM + AlertSql.ASSIGNEE + """
                  WHERE (:tenantId = 0 OR a.tenant_id = :tenantId) AND a.alarm_time >= :from AND a.alarm_time < :to
                    AND (:statusAll = 1 OR a.handling_status IN (:statuses))
                    AND (:severityAll = 1 OR a.severity IN (:severities))
@@ -87,11 +101,115 @@ public class AlertRepository {
                    AND (:kw IS NULL OR LOWER(d.name) LIKE :kw OR d.terminal_no LIKE :kw OR LOWER(t.label) LIKE :kw
                         OR LOWER(r.name) LIKE :kw OR a.vendor_alarm_id LIKE :kw)
                    AND""" + AlertSql.KIND_FILTER + (safetyOnly ? AlertSql.SAFETY_ONLY : "");
-        Long total = jdbc.queryForObject("SELECT COUNT(*)" + where, p, Long.class);
-        List<AlertRow> rows = jdbc.queryForList(SELECT + where
-                + " ORDER BY a.alarm_time DESC, a.id DESC OFFSET :offset ROWS FETCH NEXT :size ROWS ONLY", p)
-                .stream().map(AlertRepository::row).toList();
-        return PageRequests.page(rows, q.pageNumber(), q.pageSize(), total == null ? 0 : total);
+    }
+
+    /** Number of alerts matching the filters for one severity and kind (AI / ROUTINE); open = not resolved or dismissed. */
+    public record SeverityKindCount(short severity, String kind, int total, int open) {
+    }
+
+    /** Alerts matching the filters grouped by severity and kind (the severity and kind filters still apply). */
+    public List<SeverityKindCount> countBySeverityAndKind(long tenantId, Query q) {
+        return jdbc.queryForList("SELECT a.severity, CASE WHEN t.category = 3 THEN 'ROUTINE' ELSE 'AI' END AS kind,"
+                + " COUNT(*) AS total, SUM(CASE WHEN a.handling_status IN " + AlertSql.OPEN_STATUSES
+                + " THEN 1 ELSE 0 END) AS open_count" + filterWhere(false)
+                + " GROUP BY a.severity, CASE WHEN t.category = 3 THEN 'ROUTINE' ELSE 'AI' END", filterParams(tenantId, q))
+                .stream().map(r -> new SeverityKindCount(Rows.small(r, "severity"), Rows.str(r, "kind"),
+                        Rows.count(r, "total"), Rows.count(r, "open_count"))).toList();
+    }
+
+    /** Driver poll counts for one severity and kind; maxId = highest alarm id among them. */
+    public record DriverPollCount(short severity, String kind, int total, int open, long maxId) {
+    }
+
+    /**
+     * Alarms attributed to the driver (alarms.driver_id, otherwise the driver assigned to the vehicle / device at the
+     * alarm time) with alarm_time in [from, to) and id above {@code afterId} when given. Alias {@code a} etc.
+     */
+    private static final String DRIVER_POLL_WHERE = AlertSql.FROM + AlertSql.ASSIGNEE + """
+             WHERE (:tenantId = 0 OR a.tenant_id = :tenantId) AND r.id = :driverId
+               AND a.alarm_time >= :from AND a.alarm_time < :to
+               AND (:afterId IS NULL OR a.id > :afterId)
+               AND (:openOnly = 0 OR a.handling_status IN """ + AlertSql.OPEN_STATUSES + ")\n";
+
+    private static MapSqlParameterSource driverPollParams(long tenantId, long driverId, Instant from, Instant to,
+                                                          Long afterId, boolean openOnly) {
+        return new MapSqlParameterSource("tenantId", tenantId).addValue("driverId", driverId)
+                .addValue("from", Times.utc(from), Types.TIMESTAMP).addValue("to", Times.utc(to), Types.TIMESTAMP)
+                .addValue("afterId", afterId, Types.BIGINT).addValue("openOnly", openOnly, Types.BIT);
+    }
+
+    /** Driver poll: the newest {@code limit} alarms of one kind (AI / ROUTINE), highest id first. */
+    public List<AlertRow> driverPoll(long tenantId, long driverId, Instant from, Instant to, Long afterId,
+                                     boolean openOnly, String kind, int limit) {
+        return jdbc.queryForList(SELECT + DRIVER_POLL_WHERE + " AND" + AlertSql.KIND_FILTER
+                        + " ORDER BY a.id DESC OFFSET 0 ROWS FETCH NEXT :limit ROWS ONLY",
+                driverPollParams(tenantId, driverId, from, to, afterId, openOnly).addValue("kind", kind, Types.VARCHAR)
+                        .addValue("limit", limit)).stream().map(AlertRepository::row).toList();
+    }
+
+    /** Highest id among the driver's alarms with alarm_time in [from, to), or null when none. */
+    public Long driverMaxAlarmId(long tenantId, long driverId, Instant from, Instant to) {
+        return jdbc.queryForObject("SELECT MAX(a.id)" + DRIVER_POLL_WHERE,
+                driverPollParams(tenantId, driverId, from, to, null, false), Long.class);
+    }
+
+    /** Driver poll: counts per severity and kind, with the highest alarm id (the next poll cursor). */
+    public List<DriverPollCount> driverPollCounts(long tenantId, long driverId, Instant from, Instant to, Long afterId,
+                                                  boolean openOnly) {
+        return jdbc.queryForList("SELECT a.severity, CASE WHEN t.category = 3 THEN 'ROUTINE' ELSE 'AI' END AS kind,"
+                        + " COUNT(*) AS total, SUM(CASE WHEN a.handling_status IN " + AlertSql.OPEN_STATUSES
+                        + " THEN 1 ELSE 0 END) AS open_count, MAX(a.id) AS max_id" + DRIVER_POLL_WHERE
+                        + " GROUP BY a.severity, CASE WHEN t.category = 3 THEN 'ROUTINE' ELSE 'AI' END",
+                driverPollParams(tenantId, driverId, from, to, afterId, openOnly))
+                .stream().map(r -> new DriverPollCount(Rows.small(r, "severity"), Rows.str(r, "kind"),
+                        Rows.count(r, "total"), Rows.count(r, "open_count"), Rows.id(r, "max_id"))).toList();
+    }
+
+    /** Detections of one alarm type for the alert filters; detections 0 for a type without any. */
+    public record TypeDetections(int alarmTypeId, String code, String alarmName, String kind, short category,
+                                 short defaultSeverity, int detections, int open, int resolved, int dismissed,
+                                 int falsePositives, int severe, int vehicles, int drivers, Integer avgSpeedKmh,
+                                 Instant firstDetectedAt, Instant lastDetectedAt) {
+    }
+
+    /**
+     * Alerts matching the filters, grouped by alarm type, most detections first (ties: latest detection, then name).
+     * includeZero adds the active alarm types without any detection (respecting the type and kind filters) at the end.
+     */
+    public List<TypeDetections> detectionsByType(long tenantId, Query q, boolean includeZero) {
+        MapSqlParameterSource p = filterParams(tenantId, q).addValue("includeZero", includeZero, Types.BIT);
+        return jdbc.queryForList("WITH agg AS (SELECT a.alarm_type_id, COUNT(*) AS detections,"
+                + " SUM(CASE WHEN a.handling_status IN " + AlertSql.OPEN_STATUSES + " THEN 1 ELSE 0 END) AS open_count,"
+                + """
+                         SUM(CASE WHEN a.handling_status = 'RESOLVED' THEN 1 ELSE 0 END) AS resolved_count,
+                         SUM(CASE WHEN a.handling_status = 'DISMISSED' THEN 1 ELSE 0 END) AS dismissed_count,
+                         SUM(CASE WHEN a.handling_outcome = 'FALSE_POSITIVE' THEN 1 ELSE 0 END) AS false_positives,
+                         SUM(CASE WHEN a.severity = 1 THEN 1 ELSE 0 END) AS severe_count,
+                         COUNT(DISTINCT a.device_id) AS vehicles, COUNT(DISTINCT r.id) AS drivers,
+                         CAST(ROUND(AVG(CAST(a.speed_kmh AS float)), 0) AS int) AS avg_speed,
+                         MIN(a.alarm_time) AS first_at, MAX(a.alarm_time) AS last_at
+                """ + filterWhere(false) + """
+                 GROUP BY a.alarm_type_id)
+                SELECT t.id, t.code, t.label, t.category, t.default_severity, COALESCE(g.detections, 0) AS detections,
+                       COALESCE(g.open_count, 0) AS open_count, COALESCE(g.resolved_count, 0) AS resolved_count,
+                       COALESCE(g.dismissed_count, 0) AS dismissed_count, COALESCE(g.false_positives, 0) AS false_positives,
+                       COALESCE(g.severe_count, 0) AS severe_count, COALESCE(g.vehicles, 0) AS vehicles,
+                       COALESCE(g.drivers, 0) AS drivers, g.avg_speed, g.first_at, g.last_at
+                FROM dbo.alarm_types t
+                LEFT JOIN agg g ON g.alarm_type_id = t.id
+                WHERE g.alarm_type_id IS NOT NULL
+                   OR (:includeZero = 1 AND t.is_active = 1 AND (:typeAll = 1 OR t.id IN (:types))
+                       AND (:kind IS NULL OR (:kind = 'AI' AND t.category IN (1, 2, 4, 5)) OR (:kind = 'ROUTINE' AND t.category = 3)))
+                ORDER BY COALESCE(g.detections, 0) DESC, g.last_at DESC, t.label, t.id
+                """, p).stream().map(r -> {
+            short category = Rows.small(r, "category");
+            return new TypeDetections(Rows.integer(r, "id"), Rows.str(r, "code"), Rows.str(r, "label"),
+                    AlertSql.kind(category), category, Rows.small(r, "default_severity"), Rows.count(r, "detections"),
+                    Rows.count(r, "open_count"), Rows.count(r, "resolved_count"), Rows.count(r, "dismissed_count"),
+                    Rows.count(r, "false_positives"), Rows.count(r, "severe_count"), Rows.count(r, "vehicles"),
+                    Rows.count(r, "drivers"), Rows.integer(r, "avg_speed"), Rows.instant(r, "first_at"),
+                    Rows.instant(r, "last_at"));
+        }).toList();
     }
 
     public Optional<AlertRow> find(long tenantId, long id) {

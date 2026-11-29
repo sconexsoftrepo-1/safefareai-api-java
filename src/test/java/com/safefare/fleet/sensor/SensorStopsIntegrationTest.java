@@ -64,7 +64,7 @@ class SensorStopsIntegrationTest extends RbacTestSupport {
         JsonNode v = stops.at("/data/stops/0");
         assertThat(v.at("/stopName").asText()).isEqualTo("Stop A");
         assertThat(v.at("/countOfPeople").asInt()).isEqualTo(28); // last reading at the stop, not 25 + 28
-        assertThat(v.at("/stopVisitTime").asText()).isEqualTo(t.toString());
+        assertThat(Instant.parse(v.at("/stopVisitTime").asText())).isEqualTo(t);
         assertThat(v.at("/lat").decimalValue()).isEqualByComparingTo("17.385000");
         assertThat(stops.at("/data/latestOnboard/count").asInt()).isEqualTo(28);
     }
@@ -131,7 +131,7 @@ class SensorStopsIntegrationTest extends RbacTestSupport {
         JsonNode stops = body(getStops(device, null, null));
         assertThat(stops.at("/data/stops")).hasSize(1);
         assertThat(stops.at("/data/stops/0/countOfPeople").asInt()).isEqualTo(28);
-        assertThat(stops.at("/data/stops/0/stopVisitTime").asText()).isEqualTo(t.toString());
+        assertThat(Instant.parse(stops.at("/data/stops/0/stopVisitTime").asText())).isEqualTo(t);
     }
 
     @Test
@@ -222,7 +222,7 @@ class SensorStopsIntegrationTest extends RbacTestSupport {
         Map<String, Object> ist = ir("IR-1", null, "7");
         ist.put("timestamp", "2026-11-02T14:30:00+05:30");
         ingest(ist).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.results[0].timestamp").value("2026-11-02T09:00:00Z"));
+                .andExpect(jsonPath("$.data.results[0].timestamp").value("2026-11-02T14:30:00+05:30"));
         Timestamp stored = jdbc.queryForObject("SELECT [timestamp] FROM dbo.sensor WHERE device_id = ?", Timestamp.class, device);
         assertThat(stored.toLocalDateTime()).isEqualTo(LocalDateTime.of(2026, 11, 2, 9, 0));
 

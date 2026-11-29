@@ -121,6 +121,30 @@ class VendorClientTest {
     }
 
     @Test
+    void rateLimitedPathIsNotCalledAgainUntilTheVendorsWaitIsOver() {
+        respond("/alarm/getAlarmInfo",
+                "{\"code\":503,\"msg\":\"Rate limit exceeded. Please retry in 48 seconds.\",\"subCode\":\"server.busy.retry\"}");
+        respond("/group/list", "{\"code\":200,\"msg\":\"Success\",\"data\":[],\"total\":null,\"extend\":null}");
+
+        assertThat(client.post(1, "/alarm/getAlarmInfo", Map.of(), GROUPS).status()).isEqualTo(VendorStatus.RATE_LIMITED);
+        // Second call is answered locally: the mock server expects no second /alarm/getAlarmInfo request.
+        VendorResult<?> again = client.post(1, "/alarm/getAlarmInfo", Map.of(), GROUPS);
+        assertThat(again.status()).isEqualTo(VendorStatus.RATE_LIMITED);
+        assertThat(again.maybeSent()).isFalse();
+        // Other paths are unaffected.
+        assertThat(client.get(1, "/group/list", Map.of(), GROUPS).isSuccess()).isTrue();
+        server.verify();
+    }
+
+    @Test
+    void retryAfterUsesTheVendorsWait() {
+        assertThat(VendorClient.retryAfter("Rate limit exceeded. Please retry in 48 seconds.")).isEqualTo(Duration.ofSeconds(49));
+        assertThat(VendorClient.retryAfter("busy")).isEqualTo(VendorClient.DEFAULT_COOLDOWN);
+        assertThat(VendorClient.retryAfter(null)).isEqualTo(VendorClient.DEFAULT_COOLDOWN);
+        assertThat(VendorClient.retryAfter("retry in 99999 seconds")).isEqualTo(Duration.ofMinutes(10));
+    }
+
+    @Test
     void http5xxIsServerError() {
         server.expect(requestTo(BASE + "/group/list")).andRespond(withStatus(HttpStatus.BAD_GATEWAY));
         assertThat(client.get(1, "/group/list", Map.of(), GROUPS).status()).isEqualTo(VendorStatus.HTTP_SERVER_ERROR);

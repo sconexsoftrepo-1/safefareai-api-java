@@ -62,7 +62,7 @@ class PassengerCountIntegrationTest extends RbacTestSupport {
         assertThat(second.at("/sensorOverCapacityBy").asInt()).isZero();
         assertThat(second.at("/tripStartStopId").asLong()).isEqualTo(stops.get(0).at("/stopId").asLong());
         assertThat(second.at("/stopName").asText()).isEqualTo("Stop 2");
-        assertThat(second.at("/stopVisitTime").asText()).isEqualTo(at(5).toString());
+        assertThat(Instant.parse(second.at("/stopVisitTime").asText())).isEqualTo(at(5));
     }
 
     @Test
@@ -197,7 +197,7 @@ class PassengerCountIntegrationTest extends RbacTestSupport {
         assertThat(alert.at("/alarmName").asText()).isEqualTo("Passenger Count Mismatch");
         assertThat(alert.at("/kind").asText()).isEqualTo("ROUTINE");
         assertThat(alert.at("/severity").asInt()).isEqualTo(3);
-        assertThat(alert.at("/alarmTime").asText()).isEqualTo(at(5).toString());
+        assertThat(Instant.parse(alert.at("/alarmTime").asText())).isEqualTo(at(5));
         assertThat(alert.at("/handlingStatus").asText()).isEqualTo("NEW");
         assertThat(alert.at("/mediaStatus").asText()).isEqualTo("NONE");
         assertThat(alert.at("/address").asText()).isEqualTo("Stop B: sensor 23, BMS 18 (difference +5)");
@@ -305,7 +305,7 @@ class PassengerCountIntegrationTest extends RbacTestSupport {
         assertThat(d.at("/latestSensorCount").asInt()).isEqualTo(37);
         assertThat(d.at("/latestDifference").asInt()).isZero();
         assertThat(d.at("/actualOverCapacity").asBoolean()).isFalse();
-        assertThat(d.at("/lastUpdatedAt").asText()).isEqualTo(at(20).toString());
+        assertThat(Instant.parse(d.at("/lastUpdatedAt").asText())).isEqualTo(at(20));
 
         JsonNode window = body(get_(url("/passenger-summary?fromUtc=" + at(9) + "&toUtc=" + at(12)), s.token())).at("/data");
         assertThat(window.at("/totalStops").asInt()).isEqualTo(1);

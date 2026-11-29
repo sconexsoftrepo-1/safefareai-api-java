@@ -31,6 +31,9 @@ public class VehicleRepository {
                       Instant createdAt, Instant updatedAt) {
     }
 
+    public record SummaryRow(long id, String vehicleNumber, long tenantId, String vehicleType) {
+    }
+
     private static final String COLUMNS = """
             SELECT v.id, v.vehicle_number, v.vehicle_type, v.make, v.model, v.year_of_manufacture, v.chassis_number,
                    v.engine_number, v.color, v.status, v.remarks, v.passenger_capacity, d.id AS device_id, d.name AS device_name,
@@ -71,6 +74,25 @@ public class VehicleRepository {
         List<Row> rows = jdbc.queryForList(COLUMNS + where
                         + " ORDER BY v.vehicle_number, v.id OFFSET :offset ROWS FETCH NEXT :size ROWS ONLY", p)
                 .stream().map(VehicleRepository::row).toList();
+        return PageRequests.page(rows, pageNumber, pageSize, total == null ? 0 : total);
+    }
+
+    /** Lightweight listing (id, number, tenant, type) of non-deleted vehicles; tenantId 0 = all tenants. */
+    public Page<SummaryRow> searchSummary(long tenantId, String keyword, String vehicleType, int pageNumber, int pageSize) {
+        MapSqlParameterSource p = new MapSqlParameterSource("tenantId", tenantId)
+                .addValue("kw", keyword == null ? null : "%" + keyword.toLowerCase() + "%", Types.VARCHAR)
+                .addValue("type", vehicleType, Types.VARCHAR)
+                .addValue("offset", PageRequests.offset(pageNumber, pageSize)).addValue("size", pageSize);
+        String where = """
+                 WHERE (:tenantId = 0 OR v.tenant_id = :tenantId) AND v.deleted_at IS NULL
+                   AND (:type IS NULL OR v.vehicle_type = :type)
+                   AND (:kw IS NULL OR LOWER(v.vehicle_number) LIKE :kw)
+                """;
+        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM dbo.vehicles v" + where, p, Long.class);
+        List<SummaryRow> rows = jdbc.queryForList("SELECT v.id, v.vehicle_number, v.tenant_id, v.vehicle_type FROM dbo.vehicles v"
+                        + where + " ORDER BY v.vehicle_number, v.id OFFSET :offset ROWS FETCH NEXT :size ROWS ONLY", p)
+                .stream().map(r -> new SummaryRow(Rows.id(r, "id"), Rows.str(r, "vehicle_number"),
+                        Rows.id(r, "tenant_id"), Rows.str(r, "vehicle_type"))).toList();
         return PageRequests.page(rows, pageNumber, pageSize, total == null ? 0 : total);
     }
 

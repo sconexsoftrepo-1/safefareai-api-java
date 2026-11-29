@@ -77,7 +77,7 @@ class TelemetryIntegrationTest extends IntegrationTestBase {
                 .andExpect(jsonPath("$.extend.source").value("LOCAL"))
                 .andExpect(jsonPath("$.extend.fallbackReason").value("VENDOR_RATE_LIMITED"))
                 .andExpect(jsonPath("$.data.devices[0].lat").value(17.6868))
-                .andExpect(jsonPath("$.data.devices[0].deviceTime").value("2026-10-24T08:00:00Z"));
+                .andExpect(jsonPath("$.data.devices[0].deviceTime").value("2026-10-24T13:30:00+05:30"));
     }
 
     @Test
@@ -107,7 +107,7 @@ class TelemetryIntegrationTest extends IntegrationTestBase {
                         .header("Authorization", s.bearer()))
                 .andExpect(jsonPath("$.extend.source").value("LOCAL"))
                 .andExpect(jsonPath("$.data.pointCount").value(2))
-                .andExpect(jsonPath("$.data.points[0].deviceTime").value("2026-10-24T08:00:00Z"));
+                .andExpect(jsonPath("$.data.points[0].deviceTime").value("2026-10-24T13:30:00+05:30"));
 
         mvc.perform(get(url).param("from", "2026-10-01T00:00:00Z").param("to", "2026-10-24T00:00:00Z")
                         .header("Authorization", s.bearer()))

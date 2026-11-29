@@ -5,6 +5,7 @@ import com.safefare.fleet.common.api.PageRequests;
 import com.safefare.fleet.security.CurrentUser;
 import com.safefare.fleet.vehicle.VehicleService.VehicleDto;
 import com.safefare.fleet.vehicle.VehicleService.VehicleRequest;
+import com.safefare.fleet.vehicle.VehicleService.VehicleSummaryDto;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -40,6 +41,17 @@ public class VehicleController {
     @PreAuthorize("hasAuthority('vehicle.create')")
     public ResponseEntity<ApiResponse<VehicleDto>> create(@Valid @RequestBody VehicleRequest body) {
         return ResponseEntity.status(201).body(ApiResponse.created(vehicles.create(CurrentUser.get(), body)));
+    }
+
+    /** Lightweight list: vehicleId, vehicleNo, tenantId, vehicleType only. keyword matches the vehicle number. */
+    @GetMapping("/summary")
+    @PreAuthorize(READ)
+    public ApiResponse<List<VehicleSummaryDto>> summary(
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String vehicleType,
+            @RequestParam(defaultValue = PageRequests.DEFAULT_PAGE_NUMBER) @Min(1) int pageNumber,
+            @RequestParam(defaultValue = PageRequests.DEFAULT_PAGE_SIZE) @Min(1) @Max(PageRequests.MAX_PAGE_SIZE) int pageSize) {
+        return ApiResponse.page(vehicles.summary(CurrentUser.tenantId(), keyword, vehicleType, pageNumber, pageSize));
     }
 
     /** Active vehicles with no active device fitted. keyword matches number, make, model, chassis or engine number. */

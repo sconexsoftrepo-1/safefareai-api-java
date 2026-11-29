@@ -43,7 +43,7 @@ public class DriverService {
 
     public record AssignmentDto(long id, long deviceId, String deviceName, String terminalNo, long driverId,
                                 String driverName, Instant assignedFrom, Instant assignedTo, String source, boolean active) {
-        static AssignmentDto of(AssignmentRow r) {
+        public static AssignmentDto of(AssignmentRow r) {
             Instant now = Times.now();
             boolean active = !r.assignedFrom().isAfter(now) && (r.assignedTo() == null || r.assignedTo().isAfter(now));
             return new AssignmentDto(r.id(), r.deviceId(), r.deviceName(), r.terminalNo(), r.driverId(), r.driverName(),

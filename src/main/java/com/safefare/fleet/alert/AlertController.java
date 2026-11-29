@@ -8,6 +8,8 @@ import com.safefare.fleet.alert.AlertService.AssignRequest;
 import com.safefare.fleet.alert.AlertService.CommentRequest;
 import com.safefare.fleet.alert.AlertService.NoteRequest;
 import com.safefare.fleet.alert.AlertService.ResolveRequest;
+import com.safefare.fleet.alert.AlertService.DetectionRanking;
+import com.safefare.fleet.alert.AlertService.NameCount;
 import com.safefare.fleet.alert.AlertService.SearchParams;
 import com.safefare.fleet.alert.AlertService.StepRequest;
 import com.safefare.fleet.alert.AlertService.StepsDto;
@@ -68,6 +70,57 @@ public class AlertController {
             @RequestParam(defaultValue = PageRequests.DEFAULT_PAGE_SIZE) @Min(1) @Max(PageRequests.MAX_PAGE_SIZE) int pageSize) {
         return ApiResponse.page(alerts.search(CurrentUser.tenantId(), new SearchParams(from, to, status, openOnly, severity,
                 alarmTypeIds, deviceIds, driverId, assigneeUserId, kind, keyword, pageNumber, pageSize)));
+    }
+
+    /**
+     * Alert types ranked by number of detections: most detected on top, least at the bottom. Same filters as
+     * GET /alerts (default last 7 days, at most 92). Each item: rank (equal counts share a rank), alarm type, kind,
+     * detections, percent of all detections, open / resolved / dismissed / false positive / severe counts, vehicles
+     * and drivers involved, average speed, first and last detection. includeZero=true also lists the active types
+     * without detections (at the end); limit keeps only the top N.
+     */
+    @GetMapping("/alerts/ranking")
+    @PreAuthorize("hasAuthority('alarm.read')")
+    public ApiResponse<DetectionRanking> ranking(
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant to,
+            @RequestParam(required = false) List<String> status,
+            @RequestParam(defaultValue = "false") boolean openOnly,
+            @RequestParam(required = false) List<Short> severity,
+            @RequestParam(required = false) List<Integer> alarmTypeIds,
+            @RequestParam(required = false) List<Long> deviceIds,
+            @RequestParam(required = false) Long driverId,
+            @RequestParam(required = false) Long assigneeUserId,
+            @RequestParam(required = false) String kind,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(defaultValue = "false") boolean includeZero,
+            @RequestParam(required = false) @Min(1) @Max(500) Integer limit) {
+        return ApiResponse.ok(alerts.ranking(CurrentUser.tenantId(), new SearchParams(from, to, status, openOnly,
+                severity, alarmTypeIds, deviceIds, driverId, assigneeUserId, kind, keyword, 1, 1), includeZero, limit));
+    }
+
+    /**
+     * Alert / alarm names with their detection count only, most detections first: [{name, count}]. Same filters as
+     * GET /alerts/ranking.
+     */
+    @GetMapping("/alerts/ranking/names")
+    @PreAuthorize("hasAuthority('alarm.read')")
+    public ApiResponse<List<NameCount>> rankingNames(
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant to,
+            @RequestParam(required = false) List<String> status,
+            @RequestParam(defaultValue = "false") boolean openOnly,
+            @RequestParam(required = false) List<Short> severity,
+            @RequestParam(required = false) List<Integer> alarmTypeIds,
+            @RequestParam(required = false) List<Long> deviceIds,
+            @RequestParam(required = false) Long driverId,
+            @RequestParam(required = false) Long assigneeUserId,
+            @RequestParam(required = false) String kind,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(defaultValue = "false") boolean includeZero,
+            @RequestParam(required = false) @Min(1) @Max(500) Integer limit) {
+        return ApiResponse.ok(alerts.rankingNames(CurrentUser.tenantId(), new SearchParams(from, to, status, openOnly,
+                severity, alarmTypeIds, deviceIds, driverId, assigneeUserId, kind, keyword, 1, 1), includeZero, limit));
     }
 
     /** Alert with its handling history and evidence. */

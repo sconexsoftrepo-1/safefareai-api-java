@@ -19,6 +19,10 @@ import com.safefare.fleet.driver.DriverRepository;
 import com.safefare.fleet.driver.DriverService;
 import com.safefare.fleet.notification.NotificationService;
 import com.safefare.fleet.security.AuthPrincipal;
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -57,11 +61,21 @@ public class DispatchService {
     private static final Set<Short> ONLINE = Set.of((short) 1, (short) 2, (short) 5);
     private static final Set<String> EDITABLE = Set.of("ASSIGNED", "ACCEPTED", "DECLINED");
 
+    /**
+     * originLat / originLon / destinationLat / destinationLon (optional): with both points the trip is started and
+     * completed automatically from GPS. Radius in metres, 20..5000 (default fleet.dispatch-gps.default-radius-m).
+     */
     public record DispatchRequest(@NotNull Long deviceId, @NotNull Long driverId,
                                   @NotBlank @Size(max = 150) String title,
                                   @Size(max = 300) String origin, @Size(max = 300) String destination,
                                   @Size(max = 1000) String routeNotes, @Size(max = 1000) String instructions,
-                                  Instant reportingTime, @NotNull Instant scheduledStart, @NotNull Instant scheduledEnd) {
+                                  Instant reportingTime, @NotNull Instant scheduledStart, @NotNull Instant scheduledEnd,
+                                  @DecimalMin("-90") @DecimalMax("90") Double originLat,
+                                  @DecimalMin("-180") @DecimalMax("180") Double originLon,
+                                  @Min(20) @Max(5000) Integer originRadiusM,
+                                  @DecimalMin("-90") @DecimalMax("90") Double destinationLat,
+                                  @DecimalMin("-180") @DecimalMax("180") Double destinationLon,
+                                  @Min(20) @Max(5000) Integer destinationRadiusM) {
     }
 
     public record ReasonRequest(@Size(max = 500) String reason) {
@@ -149,6 +163,7 @@ public class DispatchService {
         }
         requireNoBlocking(check(tenantId, req, id));
         dispatches.update(tenantId, id, values(req));
+        dispatches.unlinkTrips(tenantId, id); // not started yet: GPS trips are linked again after the new start
         if (before.driverId() != req.driverId()) {
             dispatches.cancelPendingSwaps(tenantId, id);
             notifyDriver(before, "Trip unassigned: " + before.title(), "You are no longer assigned to this trip");
@@ -312,9 +327,14 @@ public class DispatchService {
         return own(tenantId, driverId, id);
     }
 
+    /** A dispatch GPS already started (never accepted) only records the response time and stays IN_PROGRESS. */
     @Transactional
     public Row accept(AuthPrincipal actor, long driverId, long id) {
         Row d = own(actor.tenantId(), driverId, id);
+        if (gpsStarted(d) && d.respondedAt() == null) {
+            dispatches.recordLateAcceptance(actor.tenantId(), id);
+            return load(actor.tenantId(), id);
+        }
         move(d, Set.of("ASSIGNED"), "ACCEPTED", "responded_at", null, null);
         notifyCreator(d, "Trip accepted: " + d.title(), d.driverName() + " accepted the trip");
         return load(actor.tenantId(), id);
@@ -328,20 +348,51 @@ public class DispatchService {
         return load(actor.tenantId(), id);
     }
 
+    /**
+     * Driver start: ACCEPTED -> IN_PROGRESS (started_at, driver_started_at, start_method MANUAL). On a dispatch GPS
+     * already started, only driver_started_at is recorded (once); the GPS times are kept.
+     */
     @Transactional
     public Row start(AuthPrincipal actor, long driverId, long id) {
         Row d = own(actor.tenantId(), driverId, id);
+        Instant now = Times.now();
+        if (gpsStarted(d)) {
+            if (dispatches.recordDriverStart(actor.tenantId(), id, now)) {
+                audit.record(actor.tenantId(), actor.userId(), "DISPATCH_DRIVER_START", "DISPATCH", id, null,
+                        Map.of("driverStartedAt", now.toString(), "startMethod", "GPS_AUTO"));
+            }
+            return load(actor.tenantId(), id);
+        }
         move(d, Set.of("ACCEPTED"), "IN_PROGRESS", "started_at", null, null);
+        dispatches.recordDriverStart(actor.tenantId(), id, now);
         notifyCreator(d, "Trip started: " + d.title(), d.driverName() + " started the trip");
         return load(actor.tenantId(), id);
     }
 
+    /**
+     * Driver completion: IN_PROGRESS -> COMPLETED (completed_at, driver_completed_at, completion_method MANUAL). On a
+     * dispatch GPS already completed, only driver_completed_at is recorded (once); the GPS times are kept.
+     */
     @Transactional
     public Row complete(AuthPrincipal actor, long driverId, long id) {
         Row d = own(actor.tenantId(), driverId, id);
+        Instant now = Times.now();
+        if ("COMPLETED".equals(d.status()) && "GPS_AUTO".equals(d.completionMethod())) {
+            if (dispatches.recordDriverCompletion(actor.tenantId(), id, now)) {
+                audit.record(actor.tenantId(), actor.userId(), "DISPATCH_DRIVER_COMPLETE", "DISPATCH", id, null,
+                        Map.of("driverCompletedAt", now.toString(), "completionMethod", "GPS_AUTO"));
+            }
+            return load(actor.tenantId(), id);
+        }
         move(d, Set.of("IN_PROGRESS"), "COMPLETED", "completed_at", null, null);
+        dispatches.recordDriverCompletion(actor.tenantId(), id, now);
         notifyCreator(d, "Trip completed: " + d.title(), d.driverName() + " completed the trip");
         return load(actor.tenantId(), id);
+    }
+
+    /** Started by GPS and not finished or cancelled since. */
+    private static boolean gpsStarted(Row d) {
+        return "GPS_AUTO".equals(d.startMethod()) && Set.of("IN_PROGRESS", "COMPLETED").contains(d.status());
     }
 
     // ---- rules --------------------------------------------------------------------------------------
@@ -454,6 +505,12 @@ public class DispatchService {
         if (req.reportingTime() != null && req.reportingTime().isAfter(req.scheduledStart())) {
             throw new ApiException(ErrorCode.INVALID_VALUE, "reportingTime must not be after scheduledStart");
         }
+        if ((req.originLat() == null) != (req.originLon() == null)) {
+            throw new ApiException(ErrorCode.INVALID_VALUE, "originLat and originLon must be given together");
+        }
+        if ((req.destinationLat() == null) != (req.destinationLon() == null)) {
+            throw new ApiException(ErrorCode.INVALID_VALUE, "destinationLat and destinationLon must be given together");
+        }
     }
 
     private void move(Row d, Set<String> from, String to, String column, String reasonColumn, String reason) {
@@ -496,6 +553,8 @@ public class DispatchService {
     private static Values values(DispatchRequest r) {
         return new Values(r.deviceId(), r.driverId(), r.title().trim(), Rows.trimToNull(r.origin()),
                 Rows.trimToNull(r.destination()), Rows.trimToNull(r.routeNotes()), Rows.trimToNull(r.instructions()),
-                Times.millis(r.reportingTime()), Times.millis(r.scheduledStart()), Times.millis(r.scheduledEnd()));
+                Times.millis(r.reportingTime()), Times.millis(r.scheduledStart()), Times.millis(r.scheduledEnd()),
+                r.originLat(), r.originLon(), r.originRadiusM(), r.destinationLat(), r.destinationLon(),
+                r.destinationRadiusM());
     }
 }

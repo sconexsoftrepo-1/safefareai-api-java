@@ -82,14 +82,16 @@ public class DriverAppController {
     private final WorkforceService workforce;
     private final SafetyService safety;
     private final AuditService audit;
+    private final DriverAlertPollService alertPoll;
 
     public DriverAppController(DriverRepository drivers, DispatchService dispatches, WorkforceService workforce,
-                               SafetyService safety, AuditService audit) {
+                               SafetyService safety, AuditService audit, DriverAlertPollService alertPoll) {
         this.drivers = drivers;
         this.dispatches = dispatches;
         this.workforce = workforce;
         this.safety = safety;
         this.audit = audit;
+        this.alertPoll = alertPoll;
     }
 
     // ---- profile ------------------------------------------------------------------------------------
@@ -282,6 +284,24 @@ public class DriverAppController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant to) {
         AuthPrincipal me = CurrentUser.get();
         return ApiResponse.ok(safety.driverScore(me.tenantId(), driver(me).id(), from, to));
+    }
+
+    /**
+     * Notification polling: the driver's AI events and alarms grouped by severity CRITICAL / HIGH / MEDIUM / LOW.
+     * An alarm belongs to the driver when it names the driver, otherwise when the driver was assigned to the vehicle
+     * (device) at the alarm time. First call without afterId returns the last {@code hours} (default 24); then pass
+     * the returned lastId as afterId to get only newer alerts. At most {@code limit} items per category. Details of
+     * one alert: GET /api/v1/alerts/{id}.
+     */
+    @GetMapping("/notifications/poll")
+    @PreAuthorize(APP + "hasAuthority('driver.app.safety.read')")
+    public ApiResponse<DriverAlertPollService.DriverAlertPoll> pollAlerts(
+            @RequestParam(required = false) @Min(0) Long afterId,
+            @RequestParam(defaultValue = "24") @Min(1) @Max(168) int hours,
+            @RequestParam(defaultValue = "false") boolean openOnly,
+            @RequestParam(defaultValue = "50") @Min(1) @Max(200) int limit) {
+        AuthPrincipal me = CurrentUser.get();
+        return ApiResponse.ok(alertPoll.poll(me.tenantId(), driver(me), afterId, hours, openOnly, limit));
     }
 
     // ---- readiness checklist ------------------------------------------------------------------------

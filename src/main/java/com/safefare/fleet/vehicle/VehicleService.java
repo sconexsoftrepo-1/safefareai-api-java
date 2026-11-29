@@ -43,6 +43,9 @@ public class VehicleService {
                              boolean deviceAssigned, DeviceRef device, Instant createdAt, Instant updatedAt) {
     }
 
+    public record VehicleSummaryDto(long vehicleId, String vehicleNo, long tenantId, String vehicleType) {
+    }
+
     public record VehicleRequest(@NotBlank @Size(max = 20) String vehicleNumber,
                                  @Size(max = 50) String vehicleType,
                                  @Size(max = 100) String make,
@@ -69,6 +72,13 @@ public class VehicleService {
                                  int pageNumber, int pageSize) {
         return vehicles.search(tenantId, Rows.trimToNull(keyword), Rows.trimToNull(status), Rows.trimToNull(vehicleType),
                 assigned, pageNumber, pageSize).map(VehicleService::dto);
+    }
+
+    /** Lightweight vehicle list: only vehicleId, vehicleNo, tenantId and vehicleType. */
+    @Transactional(readOnly = true)
+    public Page<VehicleSummaryDto> summary(long tenantId, String keyword, String vehicleType, int pageNumber, int pageSize) {
+        return vehicles.searchSummary(tenantId, Rows.trimToNull(keyword), Rows.trimToNull(vehicleType), pageNumber, pageSize)
+                .map(r -> new VehicleSummaryDto(r.id(), r.vehicleNumber(), r.tenantId(), r.vehicleType()));
     }
 
     /** Active vehicles with no active device fitted (candidates when installing a device). */

@@ -29,6 +29,8 @@ import org.springframework.stereotype.Component;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Keeps local data current without a user on the screen: live state (vendor 3.1, dbo.device_latest_state and
@@ -56,6 +58,8 @@ public class VendorPoller {
     private final TripBuilder trips;
     private final PollingProperties polling;
     private final VendorProperties vendor;
+    /** tenant:kind -> end of the last window fetched completely from the vendor (in memory: a start catches up). */
+    private final Map<String, Instant> alarmsFetchedUntil = new ConcurrentHashMap<>();
 
     public VendorPoller(VendorAccountRepository accounts, VendorCredentialResolver credentials, DeviceRepository devices,
                         MonitorService monitor, AlarmService alarms, VideoService video, VideoRepository exports,
@@ -93,18 +97,25 @@ public class VendorPoller {
         MDC.put("requestId", "poll-alarms");
         try {
             Instant to = Times.now();
-            Instant from = to.minus(polling.alarmLookback());
             for (long tenantId : tenants()) {
                 // The alarm search accepts at most maxQueryDevices devices per request.
                 List<Long> ids = DeviceTargets.linked(devices.findAllActive(tenantId)).stream().map(Device::getId).toList();
-                for (int i = 0; i < ids.size(); i += vendor.maxQueryDevices()) {
-                    List<Long> batch = ids.subList(i, Math.min(i + vendor.maxQueryDevices(), ids.size()));
-                    for (Kind kind : Kind.values()) {
+                for (Kind kind : Kind.values()) {
+                    String key = tenantId + ":" + kind;
+                    Instant from = alarmWindowStart(alarmsFetchedUntil.get(key), to);
+                    boolean complete = true;
+                    for (int i = 0; i < ids.size(); i += vendor.maxQueryDevices()) {
+                        List<Long> batch = ids.subList(i, Math.min(i + vendor.maxQueryDevices(), ids.size()));
                         try {
-                            pollAlarmPages(tenantId, kind, from, to, batch);
+                            complete &= pollAlarmPages(tenantId, kind, from, to, batch);
                         } catch (RuntimeException e) {
-                            log.warn("{} alarm poll failed for tenant {}: {}", kind, tenantId, e.toString());
+                            complete = false;
+                            log.warn("{} alarm poll failed for tenant {} ({} .. {}), retried next run: {}", kind,
+                                    tenantId, from, to, e.toString());
                         }
+                    }
+                    if (complete) {
+                        alarmsFetchedUntil.put(key, to);
                     }
                 }
             }
@@ -167,17 +178,37 @@ public class VendorPoller {
         }
     }
 
-    /** Fetches every page of the window (each page is stored by the search); stops when the vendor did not answer. */
-    void pollAlarmPages(long tenantId, Kind kind, Instant from, Instant to, List<Long> deviceIds) {
+    /**
+     * Start of the next alarm window: the lookback before the end of the last complete window (or before now), but
+     * never further back than the catch-up limit. After a start or failed runs this covers the whole gap.
+     */
+    Instant alarmWindowStart(Instant fetchedUntil, Instant now) {
+        Instant floor = now.minus(polling.alarmCatchup());
+        Instant from = (fetchedUntil == null ? floor : fetchedUntil).minus(polling.alarmLookback());
+        return from.isBefore(floor) ? floor : from;
+    }
+
+    /**
+     * Fetches every page of the window (each page is stored by the search); stops when the vendor did not answer.
+     * Returns false when the window was not fetched completely from the vendor.
+     */
+    boolean pollAlarmPages(long tenantId, Kind kind, Instant from, Instant to, List<Long> deviceIds) {
         for (int page = 1; page <= polling.maxAlarmPages(); page++) {
             Sourced<Page<AlarmDto>> result = alarms.search(tenantId,
                     new AlarmQuery(kind, from, to, null, deviceIds, page, PAGE_SIZE));
-            if (result.info().source() != Source.VENDOR || !result.data().hasNext()) {
-                return;
+            if (result.info().source() != Source.VENDOR) {
+                // Nothing was stored from the vendor this run (rate limit, network, ...); the next run retries.
+                log.warn("{} alarm poll for tenant {} got no vendor data (page {}, {}); retrying next run",
+                        kind, tenantId, page, result.info().fallbackReason());
+                return false;
+            }
+            if (!result.data().hasNext()) {
+                return true;
             }
         }
         log.warn("{} alarm poll for tenant {} stopped after {} pages; raise fleet.polling.max-alarm-pages",
                 kind, tenantId, polling.maxAlarmPages());
+        return true;
     }
 
     /** Tenants with exactly one active vendor account whose key resolves. */

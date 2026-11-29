@@ -46,7 +46,7 @@ class AlcoholDetectionIntegrationTest extends RbacTestSupport {
         assertThat(d.at("/sensorData").asText()).isEqualTo("1");
         assertThat(d.at("/alcoholDetected").asBoolean()).isTrue();
         assertThat(d.at("/detectionStatus").asText()).isEqualTo("DETECTED");
-        assertThat(d.at("/timestamp").asText()).isEqualTo(t.toString());
+        assertThat(Instant.parse(d.at("/timestamp").asText())).isEqualTo(t);
     }
 
     @Test
@@ -105,7 +105,7 @@ class AlcoholDetectionIntegrationTest extends RbacTestSupport {
         reading("ALC-1", t.plusSeconds(60), "1", false);
         JsonNode d = data(alcohol(device, null, null));
         assertThat(d.at("/detectionStatus").asText()).isEqualTo("NOT_DETECTED");
-        assertThat(d.at("/timestamp").asText()).isEqualTo(t.minusSeconds(60).toString());
+        assertThat(Instant.parse(d.at("/timestamp").asText())).isEqualTo(t.minusSeconds(60));
     }
 
     @Test
@@ -142,7 +142,7 @@ class AlcoholDetectionIntegrationTest extends RbacTestSupport {
         // Range covering only the first reading.
         JsonNode first = data(alcohol(device, t.minusSeconds(60), t.plusSeconds(60)).andExpect(status().isOk()));
         assertThat(first.at("/detectionStatus").asText()).isEqualTo("NOT_DETECTED");
-        assertThat(first.at("/timestamp").asText()).isEqualTo(t.toString());
+        assertThat(Instant.parse(first.at("/timestamp").asText())).isEqualTo(t);
 
         // fromUtc is inclusive, toUtc exclusive.
         assertThat(data(alcohol(device, t, t.plusSeconds(1))).at("/detectionStatus").asText()).isEqualTo("NOT_DETECTED");

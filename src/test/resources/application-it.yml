@@ -19,6 +19,9 @@ fleet:
   passenger-count:
     # The background stop-visit run would write outside the rolled-back test transaction.
     enabled: false
+  dispatch-gps:
+    # Tests call DispatchGpsService.runOnce inside their own transaction instead.
+    enabled: false
 logging:
   level:
     com.safefare.fleet.vendor.VendorFirst: OFF

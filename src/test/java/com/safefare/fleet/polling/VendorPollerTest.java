@@ -58,7 +58,8 @@ class VendorPollerTest {
 
     private final VendorPoller poller = new VendorPoller(accounts, credentials, devices, monitor, alarms, video, exports,
             trips, new PollingProperties(true, Duration.ofSeconds(15), Duration.ofSeconds(30), Duration.ofMinutes(30), 3,
-                    Duration.ofSeconds(10), Duration.ofHours(24), 50, Duration.ofMinutes(2), Duration.ofHours(24)),
+                    Duration.ofSeconds(10), Duration.ofHours(24), 50, Duration.ofMinutes(2), Duration.ofHours(24),
+                    Duration.ofHours(12)),
             new VendorProperties(true, "1.0", "en", Duration.ofSeconds(5), Duration.ofSeconds(15), "UTC", 100,
                     Duration.ofDays(7), 2));
 
@@ -137,9 +138,48 @@ class VendorPollerTest {
         ArgumentCaptor<AlarmQuery> q = ArgumentCaptor.forClass(AlarmQuery.class);
         verify(alarms, times(4)).search(eq(1L), q.capture());
         assertThat(q.getAllValues()).extracting(AlarmQuery::deviceIds)
-                .containsExactly(List.of(10L, 11L), List.of(10L, 11L), List.of(12L), List.of(12L));
+                .containsExactly(List.of(10L, 11L), List.of(12L), List.of(10L, 11L), List.of(12L));
         assertThat(q.getAllValues()).extracting(AlarmQuery::kind)
-                .containsExactly(Kind.AI, Kind.ROUTINE, Kind.AI, Kind.ROUTINE);
+                .containsExactly(Kind.AI, Kind.AI, Kind.ROUTINE, Kind.ROUTINE);
+    }
+
+    @Test
+    void alarmWindowCatchesUpAfterAStartOrFailedRunsWithinTheLimit() {
+        Instant now = Instant.parse("2026-11-17T09:30:00Z");
+        // first run after a start: the whole catch-up period
+        assertThat(poller.alarmWindowStart(null, now)).isEqualTo(now.minus(Duration.ofHours(12)));
+        // regular run: lookback before the last complete window
+        assertThat(poller.alarmWindowStart(now.minusSeconds(30), now))
+                .isEqualTo(now.minusSeconds(30).minus(Duration.ofMinutes(30)));
+        // last complete window 3 h ago (rate limited since): back to it, minus the lookback
+        assertThat(poller.alarmWindowStart(now.minus(Duration.ofHours(3)), now))
+                .isEqualTo(now.minus(Duration.ofHours(3)).minus(Duration.ofMinutes(30)));
+        // never further than the catch-up limit
+        assertThat(poller.alarmWindowStart(now.minus(Duration.ofDays(3)), now)).isEqualTo(now.minus(Duration.ofHours(12)));
+    }
+
+    @Test
+    void aFailedAlarmRunIsRetriedFromTheLastCompleteWindow() {
+        tenants(1L);
+        List<Device> active = List.of(device(10L));
+        when(devices.findAllActive(1L)).thenReturn(active);
+        when(alarms.search(anyLong(), any()))
+                .thenReturn(vendorPage(1, 1), vendorPage(1, 1)) // run 1: AI, ROUTINE complete
+                .thenThrow(new IllegalStateException("rate limited")) // run 2: AI fails
+                .thenReturn(vendorPage(1, 1)); // run 2 ROUTINE, run 3 AI and ROUTINE
+
+        poller.pollAlarms();
+        poller.pollAlarms();
+        poller.pollAlarms();
+
+        ArgumentCaptor<AlarmQuery> q = ArgumentCaptor.forClass(AlarmQuery.class);
+        verify(alarms, times(6)).search(eq(1L), q.capture());
+        List<AlarmQuery> all = q.getAllValues();
+        // run 1 catches up 12 h; run 3 AI restarts from run 1's window (run 2 failed), ROUTINE from run 2's
+        assertThat(Duration.between(all.get(0).from(), all.get(0).to())).isEqualTo(Duration.ofHours(12));
+        assertThat(all.get(4).kind()).isEqualTo(Kind.AI);
+        assertThat(all.get(4).from()).isEqualTo(all.get(0).to().minus(Duration.ofMinutes(30)));
+        assertThat(all.get(5).from()).isEqualTo(all.get(3).to().minus(Duration.ofMinutes(30)));
     }
 
     @Test

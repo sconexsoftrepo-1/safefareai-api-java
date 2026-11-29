@@ -87,7 +87,7 @@ class AlarmIntegrationTest extends IntegrationTestBase {
                 .andExpect(jsonPath("$.total").value(1))
                 .andExpect(jsonPath("$.data[0].deviceId").value(device.getId()))
                 .andExpect(jsonPath("$.data[0].videoUrl").value("http://vendor.test/a.mp4"))
-                .andExpect(jsonPath("$.data[0].alarmTime").value("2026-10-24T11:02:02Z"));
+                .andExpect(jsonPath("$.data[0].alarmTime").value("2026-10-24T16:32:02+05:30"));
     }
 
     @Test

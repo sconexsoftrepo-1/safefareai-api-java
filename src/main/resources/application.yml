@@ -47,22 +47,51 @@ spring:
       pool:
         size: 5
 
-springdoc:
-  api-docs:
-    enabled: ${FLEET_SWAGGER_ENABLED:true}
-  swagger-ui:
-    enabled: ${FLEET_SWAGGER_ENABLED:true}
 
+
+# ── Server ─────────────────────────────────────────────────────────────────
 server:
   port: ${SERVER_PORT:9096}
-  # Honour X-Forwarded-* from a reverse proxy (correct host/https in Swagger "Try it out").
   forward-headers-strategy: framework
+  compression:
+    enabled: true
+    mime-types: application/json,text/plain
+    min-response-size: 2048
   error:
     include-message: never
     include-stacktrace: never
     include-binding-errors: never
+  servlet:
+    context-path: /safe-fare
+
+
+application:
+  domain: ${Safe_Fare_APP_DOMAIN}
+
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+    enabled: ${FLEET_SWAGGER_ENABLED:true}
+
+  swagger-ui:
+    path: /swagger-ui.html
+    operations-sorter: method
+    tags-sorter: alpha
+    url: /safe-fare/v3/api-docs
+    config-url: /safe-fare/v3/api-docs/swagger-config
+    oauth2-redirect-url: ${Safe_Fare_APP_DOMAIN}/safe-fare/swagger-ui/oauth2-redirect.html
+    enabled: ${FLEET_SWAGGER_ENABLED:true}
+
+swagger:
+  server-url: ${Safe_Fare_APP_DOMAIN}/safe-fare
+  server-description: Staging Server
 
 fleet:
+  api:
+    # Zone of every timestamp in API responses, written with its offset (2026-11-17T18:01:48+05:30). Data is stored
+    # in UTC; requests may send Z or any offset.
+    time-zone: ${FLEET_API_TIME_ZONE:Asia/Kolkata}
   security:
     # Base64 encoded, at least 32 bytes. Example to generate: openssl rand -base64 48
     jwt-secret: ${FLEET_JWT_SECRET:}
@@ -111,9 +140,14 @@ fleet:
     # application instances, enable it on one only.
     enabled: ${FLEET_POLLING_ENABLED:true}
     realtime-interval: ${FLEET_POLLING_REALTIME_INTERVAL:15s}
-    alarm-interval: ${FLEET_POLLING_ALARM_INTERVAL:5s}
+    # Not lower: GPSTrackTech answers 503 "Rate limit exceeded" to the alarm endpoints at 5s, and then no alarm is
+    # stored at all. VendorClient also waits out the "retry in N seconds" the vendor asks for.
+    alarm-interval: ${FLEET_POLLING_ALARM_INTERVAL:30s}
     # Each alarm poll re-reads this window, so alarms the vendor reports late are still picked up.
     alarm-lookback: ${FLEET_POLLING_ALARM_LOOKBACK:30m}
+    # After a start, or after polls that got no vendor data (rate limit, network), the next successful poll reaches
+    # back to the last fully fetched window, at most this far, so alarms raised in the gap are still stored.
+    alarm-catchup: ${FLEET_POLLING_ALARM_CATCHUP:12h}
     max-alarm-pages: 20
     # Status of open video exports (vendor 4.5), until READY / FAILED or older than export-max-age.
     export-interval: ${FLEET_POLLING_EXPORT_INTERVAL:10s}
@@ -154,6 +188,38 @@ fleet:
     trip-lookback: ${FLEET_PASSENGER_COUNT_TRIP_LOOKBACK:12h}
     # A sensor-vs-BMS difference of at least this many passengers raises a mismatch alert.
     mismatch-alert-threshold: ${FLEET_PASSENGER_COUNT_MISMATCH_ALERT_THRESHOLD:1}
+  dispatch-gps:
+    # Automatic dispatch start (departure from the origin) and completion (arrival at the destination) from stored
+    # GPS (dbo.device_positions), plus linking of GPS trips to their dispatch (dbo.trips.dispatch_id). Only dispatches
+    # with origin and destination coordinates are started / completed automatically. Enable on one instance only.
+    enabled: ${FLEET_DISPATCH_GPS_ENABLED:true}
+    interval: ${FLEET_DISPATCH_GPS_INTERVAL:60s}
+    # Origin / destination zone radius when the dispatch has none, and the extra distance needed to count as "left".
+    default-radius-m: ${FLEET_DISPATCH_GPS_DEFAULT_RADIUS_M:150}
+    exit-hysteresis-m: ${FLEET_DISPATCH_GPS_EXIT_HYSTERESIS_M:50}
+    moving-kmh: ${FLEET_DISPATCH_GPS_MOVING_KMH:5}
+    # Departure: at the origin at least origin-min-presence (looking back origin-lookback for a parked vehicle), then
+    # moving for sustained-movement, min-departure-distance-m away and min-path-distance-m driven.
+    origin-min-presence: ${FLEET_DISPATCH_GPS_ORIGIN_MIN_PRESENCE:1m}
+    origin-lookback: ${FLEET_DISPATCH_GPS_ORIGIN_LOOKBACK:12h}
+    sustained-movement: ${FLEET_DISPATCH_GPS_SUSTAINED_MOVEMENT:2m}
+    min-departure-distance-m: ${FLEET_DISPATCH_GPS_MIN_DEPARTURE_DISTANCE_M:300}
+    min-path-distance-m: ${FLEET_DISPATCH_GPS_MIN_PATH_DISTANCE_M:500}
+    # GPS silence longer than this breaks a movement run.
+    max-position-gap: ${FLEET_DISPATCH_GPS_MAX_POSITION_GAP:3m}
+    # A departure counts from this long before the scheduled start.
+    early-start-tolerance: ${FLEET_DISPATCH_GPS_EARLY_START_TOLERANCE:30m}
+    # Arrival: inside the destination zone at least this long.
+    arrival-dwell: ${FLEET_DISPATCH_GPS_ARRIVAL_DWELL:5m}
+    # No arrival this long after the scheduled end: gps_status NOT_REACHED, the dispatcher is notified.
+    overdue-grace: ${FLEET_DISPATCH_GPS_OVERDUE_GRACE:6h}
+    # GPS times are still added this long after a manual completion.
+    late-detection-grace: ${FLEET_DISPATCH_GPS_LATE_DETECTION_GRACE:6h}
+    # Statuses GPS may move to IN_PROGRESS (ASSIGNED = the driver never accepted).
+    auto-start-from: ${FLEET_DISPATCH_GPS_AUTO_START_FROM:ASSIGNED,ACCEPTED}
+    # GPS arrival moves IN_PROGRESS to COMPLETED (false: only system_completed_at is recorded).
+    auto-complete: ${FLEET_DISPATCH_GPS_AUTO_COMPLETE:true}
+    max-dispatches-per-run: ${FLEET_DISPATCH_GPS_MAX_DISPATCHES_PER_RUN:500}
   alarm-alerts:
     # In-app notification (type AI_EVENT or ALARM) when a vendor alarm is stored for the first time.
     enabled: ${FLEET_ALARM_ALERTS_ENABLED:true}

@@ -23,15 +23,49 @@ public class DispatchRepository {
     public static final List<String> OPEN = List.of("ASSIGNED", "ACCEPTED", "IN_PROGRESS");
 
     public record Values(long deviceId, long driverId, String title, String origin, String destination, String routeNotes,
-                         String instructions, Instant reportingTime, Instant scheduledStart, Instant scheduledEnd) {
+                         String instructions, Instant reportingTime, Instant scheduledStart, Instant scheduledEnd,
+                         Double originLat, Double originLon, Integer originRadiusM, Double destinationLat,
+                         Double destinationLon, Integer destinationRadiusM) {
+
+        /** GPS automation needs both points. */
+        boolean hasGpsPoints() {
+            return originLat != null && originLon != null && destinationLat != null && destinationLon != null;
+        }
     }
 
+    /**
+     * A dispatch, which is also its Master Trip (masterTripId = id). startedAt / completedAt: the first start /
+     * completion (driver or GPS); driverStartedAt / systemStartedAt and driverCompletedAt / systemCompletedAt are
+     * recorded separately and never overwritten. startMethod / completionMethod: what changed the status.
+     */
     public record Row(long id, long tenantId, long deviceId, String deviceName, String terminalNo, long driverId, String driverName,
                       Long driverUserId, String title, String origin, String destination, String routeNotes,
                       String instructions, Instant reportingTime, Instant scheduledStart, Instant scheduledEnd,
                       @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"ASSIGNED", "ACCEPTED", "DECLINED", "IN_PROGRESS", "COMPLETED", "CANCELLED"})
                       String status, String declineReason, String cancelReason, Instant respondedAt, Instant startedAt,
-                      Instant completedAt, Long createdBy, Instant createdAt, Instant updatedAt, Long pendingSwapRequestId) {
+                      Instant completedAt, Long createdBy, Instant createdAt, Instant updatedAt, Long pendingSwapRequestId,
+                      Double originLat, Double originLon, Integer originRadiusM, Double destinationLat,
+                      Double destinationLon, Integer destinationRadiusM, Instant driverStartedAt,
+                      Instant systemStartedAt, Instant driverCompletedAt, Instant systemCompletedAt,
+                      @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"MANUAL", "GPS_AUTO"}) String startMethod,
+                      @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"MANUAL", "GPS_AUTO"}) String completionMethod,
+                      @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"PENDING", "AT_ORIGIN", "DEPARTED", "ARRIVING", "ARRIVED", "NOT_REACHED", "NO_LOCATION"})
+                      String gpsStatus, Instant gpsCheckedAt) {
+
+        public boolean hasGpsPoints() {
+            return originLat != null && originLon != null && destinationLat != null && destinationLon != null;
+        }
+
+        /** Journey start: GPS departure, else the driver's start, else started_at (null when not started). */
+        public Instant journeyStart() {
+            return systemStartedAt != null ? systemStartedAt : driverStartedAt != null ? driverStartedAt : startedAt;
+        }
+
+        /** Journey end: GPS arrival, else the driver's completion, else completed_at (null while open). */
+        public Instant journeyEnd() {
+            return systemCompletedAt != null ? systemCompletedAt
+                    : driverCompletedAt != null ? driverCompletedAt : completedAt;
+        }
     }
 
     public record SwapRow(long id, long dispatchId, String dispatchTitle, Instant scheduledStart, Instant scheduledEnd,
@@ -58,7 +92,10 @@ public class DispatchRepository {
                    s.reporting_time, s.scheduled_start, s.scheduled_end, s.status, s.decline_reason, s.cancel_reason,
                    s.responded_at, s.started_at, s.completed_at, s.created_by, s.created_at, s.updated_at,
                    (SELECT TOP 1 q.id FROM dbo.dispatch_swap_requests q WHERE q.dispatch_id = s.id AND q.status = 'PENDING')
-                       AS pending_swap_id
+                       AS pending_swap_id,
+                   s.origin_lat, s.origin_lon, s.origin_radius_m, s.destination_lat, s.destination_lon,
+                   s.destination_radius_m, s.driver_started_at, s.system_started_at, s.driver_completed_at,
+                   s.system_completed_at, s.start_method, s.completion_method, s.gps_status, s.gps_checked_at
             FROM dbo.dispatches s
             JOIN dbo.devices d ON d.id = s.device_id
             JOIN dbo.drivers r ON r.id = s.driver_id
@@ -102,6 +139,41 @@ public class DispatchRepository {
         return PageRequests.page(rows, pageNumber, pageSize, total == null ? 0 : total);
     }
 
+    /** Trip stage on the mobile app: CURRENT (in progress), UPCOMING (assigned / accepted, not yet over), COMPLETED. */
+    public enum Stage { CURRENT, UPCOMING, COMPLETED }
+
+    /**
+     * Dispatches of one stage. CURRENT: IN_PROGRESS, latest start first (from / to ignored). UPCOMING: ASSIGNED or
+     * ACCEPTED, ending after {@code now} and starting before {@code to}, soonest first. COMPLETED: COMPLETED with
+     * completed_at in [from, to), latest first.
+     */
+    public Page<Row> searchStage(long tenantId, Stage stage, Instant now, Instant from, Instant to, Long driverId,
+                                 Long deviceId, int pageNumber, int pageSize) {
+        MapSqlParameterSource p = new MapSqlParameterSource("tenantId", tenantId)
+                .addValue("now", Times.utc(now), Types.TIMESTAMP)
+                .addValue("from", Times.utc(from), Types.TIMESTAMP).addValue("to", Times.utc(to), Types.TIMESTAMP)
+                .addValue("driverId", driverId, Types.BIGINT).addValue("deviceId", deviceId, Types.BIGINT)
+                .addValue("offset", PageRequests.offset(pageNumber, pageSize)).addValue("size", pageSize);
+        String stageWhere = switch (stage) {
+            case CURRENT -> " AND s.status = 'IN_PROGRESS'";
+            case UPCOMING -> " AND s.status IN ('ASSIGNED','ACCEPTED') AND s.scheduled_end > :now AND s.scheduled_start < :to";
+            case COMPLETED -> " AND s.status = 'COMPLETED' AND s.completed_at >= :from AND s.completed_at < :to";
+        };
+        String order = switch (stage) {
+            case CURRENT -> " ORDER BY COALESCE(s.started_at, s.scheduled_start) DESC, s.id DESC";
+            case UPCOMING -> " ORDER BY s.scheduled_start, s.id";
+            case COMPLETED -> " ORDER BY s.completed_at DESC, s.id DESC";
+        };
+        String where = """
+                 WHERE (:tenantId = 0 OR s.tenant_id = :tenantId)
+                   AND (:driverId IS NULL OR s.driver_id = :driverId) AND (:deviceId IS NULL OR s.device_id = :deviceId)
+                """ + stageWhere;
+        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM dbo.dispatches s" + where, p, Long.class);
+        List<Row> rows = jdbc.queryForList(SELECT + where + order + " OFFSET :offset ROWS FETCH NEXT :size ROWS ONLY", p)
+                .stream().map(DispatchRepository::row).toList();
+        return PageRequests.page(rows, pageNumber, pageSize, total == null ? 0 : total);
+    }
+
     public Optional<Row> find(long tenantId, long id) {
         return jdbc.queryForList(SELECT + " WHERE (:tenantId = 0 OR s.tenant_id = :tenantId) AND s.id = :id", Map.of("tenantId", tenantId, "id", id))
                 .stream().map(DispatchRepository::row).findFirst();
@@ -110,22 +182,179 @@ public class DispatchRepository {
     public long insert(long tenantId, Long createdBy, Values v) {
         return jdbc.queryForObject("""
                 INSERT INTO dbo.dispatches (tenant_id, device_id, driver_id, title, origin, destination, route_notes,
-                                            instructions, reporting_time, scheduled_start, scheduled_end, status, created_by)
+                                            instructions, reporting_time, scheduled_start, scheduled_end, status, created_by,
+                                            origin_lat, origin_lon, origin_radius_m, destination_lat, destination_lon,
+                                            destination_radius_m, gps_status)
                 OUTPUT inserted.id
                 VALUES (:tenantId, :deviceId, :driverId, :title, :origin, :destination, :routeNotes, :instructions,
-                        :reporting, :start, :end, 'ASSIGNED', :createdBy)
+                        :reporting, :start, :end, 'ASSIGNED', :createdBy, :originLat, :originLon, :originRadius,
+                        :destLat, :destLon, :destRadius, :gpsStatus)
                 """, values(tenantId, v).addValue("createdBy", createdBy, Types.BIGINT), Long.class);
     }
 
-    /** Replaces the plan and sends it back to the driver (status ASSIGNED). */
+    /**
+     * Replaces the plan and sends it back to the driver (status ASSIGNED). Only allowed before the start, so the GPS
+     * detection restarts from PENDING (or NO_LOCATION without both points).
+     */
     public void update(long tenantId, long id, Values v) {
         jdbc.update("""
                 UPDATE dbo.dispatches SET device_id = :deviceId, driver_id = :driverId, title = :title, origin = :origin,
                        destination = :destination, route_notes = :routeNotes, instructions = :instructions,
                        reporting_time = :reporting, scheduled_start = :start, scheduled_end = :end, status = 'ASSIGNED',
-                       decline_reason = NULL, responded_at = NULL, updated_at = :now
+                       decline_reason = NULL, responded_at = NULL, updated_at = :now,
+                       origin_lat = :originLat, origin_lon = :originLon, origin_radius_m = :originRadius,
+                       destination_lat = :destLat, destination_lon = :destLon, destination_radius_m = :destRadius,
+                       gps_status = :gpsStatus, gps_checked_at = NULL
                 WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id
                 """, values(tenantId, v).addValue("id", id).addValue("now", Times.utc(Times.now()), Types.TIMESTAMP));
+    }
+
+    // ---- master trip: driver / GPS timestamps -------------------------------------------------------
+
+    /** Records the driver's manual start once (after the status moved, or on a GPS-started dispatch). */
+    public boolean recordDriverStart(long tenantId, long id, Instant at) {
+        return jdbc.update("""
+                UPDATE dbo.dispatches SET driver_started_at = :at, start_method = COALESCE(start_method, 'MANUAL'),
+                       updated_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND driver_started_at IS NULL
+                """, stamp(tenantId, id, at)) > 0;
+    }
+
+    /** Records the driver's manual completion once (after the status moved, or on a GPS-completed dispatch). */
+    public boolean recordDriverCompletion(long tenantId, long id, Instant at) {
+        return jdbc.update("""
+                UPDATE dbo.dispatches SET driver_completed_at = :at,
+                       completion_method = COALESCE(completion_method, 'MANUAL'), updated_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND driver_completed_at IS NULL
+                """, stamp(tenantId, id, at)) > 0;
+    }
+
+    /** Accepting a dispatch GPS already started: only the response time is recorded, the status stays. */
+    public boolean recordLateAcceptance(long tenantId, long id) {
+        return jdbc.update("""
+                UPDATE dbo.dispatches SET responded_at = :at, updated_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND status = 'IN_PROGRESS'
+                  AND start_method = 'GPS_AUTO' AND responded_at IS NULL
+                """, stamp(tenantId, id, Times.now())) > 0;
+    }
+
+    /** GPS departure on a dispatch not yet started: moves it to IN_PROGRESS (guarded by status and timestamp). */
+    public boolean gpsStart(long tenantId, long id, Collection<String> fromStatuses, Instant at) {
+        return jdbc.update("""
+                UPDATE dbo.dispatches SET status = 'IN_PROGRESS', started_at = COALESCE(started_at, :at),
+                       system_started_at = :at, start_method = 'GPS_AUTO', gps_status = 'DEPARTED', updated_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND status IN (:from)
+                  AND system_started_at IS NULL
+                """, stamp(tenantId, id, at).addValue("from", fromStatuses)) > 0;
+    }
+
+    /** GPS departure on a dispatch the driver already started: only the system time is recorded. */
+    public boolean recordSystemStart(long tenantId, long id, Instant at) {
+        return jdbc.update("""
+                UPDATE dbo.dispatches SET system_started_at = :at,
+                       gps_status = CASE WHEN gps_status IN ('PENDING','AT_ORIGIN') THEN 'DEPARTED' ELSE gps_status END,
+                       updated_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND system_started_at IS NULL
+                """, stamp(tenantId, id, at)) > 0;
+    }
+
+    /** GPS arrival on an IN_PROGRESS dispatch: moves it to COMPLETED (guarded by status and timestamp). */
+    public boolean gpsComplete(long tenantId, long id, Instant at) {
+        return jdbc.update("""
+                UPDATE dbo.dispatches SET status = 'COMPLETED', completed_at = COALESCE(completed_at, :at),
+                       system_completed_at = :at, completion_method = 'GPS_AUTO', gps_status = 'ARRIVED',
+                       updated_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND status = 'IN_PROGRESS'
+                  AND system_completed_at IS NULL
+                """, stamp(tenantId, id, at)) > 0;
+    }
+
+    /** GPS arrival on a dispatch completed by the driver (or with auto-complete off): only the system time. */
+    public boolean recordSystemCompletion(long tenantId, long id, Instant at) {
+        return jdbc.update("""
+                UPDATE dbo.dispatches SET system_completed_at = :at, gps_status = 'ARRIVED', updated_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND system_completed_at IS NULL
+                """, stamp(tenantId, id, at)) > 0;
+    }
+
+    /** Detection progress; returns false when the status was already this value (only the check time moves). */
+    public boolean setGpsStatus(long tenantId, long id, String gpsStatus) {
+        MapSqlParameterSource p = stamp(tenantId, id, Times.now()).addValue("gps", gpsStatus, Types.VARCHAR);
+        int changed = jdbc.update("""
+                UPDATE dbo.dispatches SET gps_status = :gps, gps_checked_at = :now
+                WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id AND (gps_status IS NULL OR gps_status <> :gps)
+                """, p);
+        if (changed == 0) {
+            jdbc.update("UPDATE dbo.dispatches SET gps_checked_at = :now WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND id = :id", p);
+        }
+        return changed > 0;
+    }
+
+    /**
+     * Dispatches the GPS job evaluates (all tenants): not yet started ones with both points whose window is near;
+     * IN_PROGRESS ones scheduled to end after {@code inProgressFloor}; COMPLETED ones completed after
+     * {@code completedFloor} (late GPS arrival, late GPS trips).
+     */
+    public List<Row> gpsCandidates(Instant startHorizon, Instant notStartedFloor, Instant inProgressFloor,
+                                   Instant completedFloor, int limit) {
+        return jdbc.queryForList(SELECT + """
+                 WHERE (s.status IN ('ASSIGNED','ACCEPTED') AND s.origin_lat IS NOT NULL AND s.destination_lat IS NOT NULL
+                        AND s.scheduled_start <= :horizon AND s.scheduled_end >= :notStartedFloor)
+                    OR (s.status = 'IN_PROGRESS' AND s.scheduled_end >= :inProgressFloor)
+                    OR (s.status = 'COMPLETED' AND s.completed_at >= :completedFloor)
+                 ORDER BY s.scheduled_start, s.id OFFSET 0 ROWS FETCH NEXT :limit ROWS ONLY
+                """, new MapSqlParameterSource().addValue("horizon", Times.utc(startHorizon), Types.TIMESTAMP)
+                .addValue("notStartedFloor", Times.utc(notStartedFloor), Types.TIMESTAMP)
+                .addValue("inProgressFloor", Times.utc(inProgressFloor), Types.TIMESTAMP)
+                .addValue("completedFloor", Times.utc(completedFloor), Types.TIMESTAMP)
+                .addValue("limit", limit)).stream().map(DispatchRepository::row).toList();
+    }
+
+    /** Another dispatch of the device is IN_PROGRESS, or an earlier open one is still within its window. */
+    public boolean deviceBusyFor(long tenantId, long deviceId, long dispatchId, Instant scheduledStart,
+                                 Instant earliestOpenEnd) {
+        Integer n = jdbc.queryForObject("""
+                SELECT COUNT(*) FROM dbo.dispatches
+                WHERE tenant_id = :tenantId AND device_id = :deviceId AND id <> :id
+                  AND (status = 'IN_PROGRESS'
+                       OR (status IN ('ASSIGNED','ACCEPTED') AND scheduled_start < :start AND scheduled_end >= :openEnd))
+                """, new MapSqlParameterSource("tenantId", tenantId).addValue("deviceId", deviceId)
+                .addValue("id", dispatchId).addValue("start", Times.utc(scheduledStart), Types.TIMESTAMP)
+                .addValue("openEnd", Times.utc(earliestOpenEnd), Types.TIMESTAMP), Integer.class);
+        return n != null && n > 0;
+    }
+
+    // ---- master trip: GPS trips (dbo.trips.dispatch_id) ---------------------------------------------
+
+    /**
+     * Links the device's GPS trips overlapping [from, to) (open trips run until now) to the dispatch and unlinks the
+     * ones no longer overlapping. A trip already linked to another dispatch keeps that link. Returns trips linked.
+     */
+    public int linkTrips(long tenantId, long dispatchId, long deviceId, Instant from, Instant to, Instant now) {
+        MapSqlParameterSource p = new MapSqlParameterSource("tenantId", tenantId).addValue("id", dispatchId)
+                .addValue("deviceId", deviceId).addValue("from", Times.utc(from), Types.TIMESTAMP)
+                .addValue("to", Times.utc(to), Types.TIMESTAMP).addValue("now", Times.utc(now), Types.TIMESTAMP);
+        jdbc.update("""
+                UPDATE dbo.trips SET dispatch_id = NULL
+                WHERE tenant_id = :tenantId AND dispatch_id = :id
+                  AND NOT (device_id = :deviceId AND start_time < :to AND COALESCE(end_time, :now) > :from)
+                """, p);
+        return jdbc.update("""
+                UPDATE dbo.trips SET dispatch_id = :id
+                WHERE tenant_id = :tenantId AND device_id = :deviceId AND dispatch_id IS NULL
+                  AND start_time < :to AND COALESCE(end_time, :now) > :from
+                """, p);
+    }
+
+    /** Removes every GPS trip link of the dispatch (plan edited before the start). */
+    public void unlinkTrips(long tenantId, long dispatchId) {
+        jdbc.update("UPDATE dbo.trips SET dispatch_id = NULL WHERE tenant_id = :tenantId AND dispatch_id = :id",
+                Map.of("tenantId", tenantId, "id", dispatchId));
+    }
+
+    private static MapSqlParameterSource stamp(long tenantId, long id, Instant at) {
+        return new MapSqlParameterSource("tenantId", tenantId).addValue("id", id)
+                .addValue("at", Times.utc(at), Types.TIMESTAMP).addValue("now", Times.utc(Times.now()), Types.TIMESTAMP);
     }
 
     /**
@@ -282,7 +511,12 @@ public class DispatchRepository {
                 .addValue("routeNotes", v.routeNotes(), Types.NVARCHAR).addValue("instructions", v.instructions(), Types.NVARCHAR)
                 .addValue("reporting", Times.utc(v.reportingTime()), Types.TIMESTAMP)
                 .addValue("start", Times.utc(v.scheduledStart()), Types.TIMESTAMP)
-                .addValue("end", Times.utc(v.scheduledEnd()), Types.TIMESTAMP);
+                .addValue("end", Times.utc(v.scheduledEnd()), Types.TIMESTAMP)
+                .addValue("originLat", v.originLat(), Types.DOUBLE).addValue("originLon", v.originLon(), Types.DOUBLE)
+                .addValue("originRadius", v.originRadiusM(), Types.INTEGER)
+                .addValue("destLat", v.destinationLat(), Types.DOUBLE).addValue("destLon", v.destinationLon(), Types.DOUBLE)
+                .addValue("destRadius", v.destinationRadiusM(), Types.INTEGER)
+                .addValue("gpsStatus", v.hasGpsPoints() ? "PENDING" : "NO_LOCATION", Types.VARCHAR);
     }
 
     private static Row row(Map<String, Object> r) {
@@ -293,7 +527,12 @@ public class DispatchRepository {
                 Rows.str(r, "status"), Rows.str(r, "decline_reason"), Rows.str(r, "cancel_reason"),
                 Rows.instant(r, "responded_at"), Rows.instant(r, "started_at"), Rows.instant(r, "completed_at"),
                 Rows.lng(r, "created_by"), Rows.instant(r, "created_at"), Rows.instant(r, "updated_at"),
-                Rows.lng(r, "pending_swap_id"));
+                Rows.lng(r, "pending_swap_id"), Rows.dbl(r, "origin_lat"), Rows.dbl(r, "origin_lon"),
+                Rows.integer(r, "origin_radius_m"), Rows.dbl(r, "destination_lat"), Rows.dbl(r, "destination_lon"),
+                Rows.integer(r, "destination_radius_m"), Rows.instant(r, "driver_started_at"),
+                Rows.instant(r, "system_started_at"), Rows.instant(r, "driver_completed_at"),
+                Rows.instant(r, "system_completed_at"), Rows.str(r, "start_method"), Rows.str(r, "completion_method"),
+                Rows.str(r, "gps_status"), Rows.instant(r, "gps_checked_at"));
     }
 
     private static SwapRow swap(Map<String, Object> r) {
