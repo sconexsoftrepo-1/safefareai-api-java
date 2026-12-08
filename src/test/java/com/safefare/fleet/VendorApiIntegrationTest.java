@@ -18,6 +18,7 @@ import java.util.Map;
 import static com.safefare.fleet.support.VendorFixtures.vehicle;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -174,6 +175,53 @@ class VendorApiIntegrationTest extends IntegrationTestBase {
                 "params", Map.of("oilSetType", "1"), "confirm", true)).andExpect(status().isForbidden());
         verify(vendor, never()).get(eq(admin.tenantId()), eq("/command/oilElectricSet"), anyMap(), any());
         verify(vendor, never()).get(eq(operator.tenantId()), eq("/command/oilElectricSet"), anyMap(), any());
+    }
+
+    @Test
+    void propertiesQuerySendsVendorVehicleIdStoresCommandNoAndSavesAttributes() throws Exception {
+        Session s = session("OPERATOR");
+        long[] ids = devices(s);
+        String commandNo = "20f3c80a-2c46-4bee-9248-74b1f633af1a";
+        vendorGet(s, "/command/propertiesQuery", VendorResult.success(json.readTree("{\"commandNo\":\"" + commandNo + "\"}"), null));
+
+        JsonNode sent = body(postJson("/api/v1/commands", s.token(), Map.of("type", "PROPERTIES_QUERY",
+                "deviceIds", List.of(ids[0]))).andExpect(status().isCreated()));
+        long commandId = sent.at("/data/id").asLong();
+        assertThat(sent.at("/data/section").asText()).isEqualTo("8.1");
+        assertThat(sent.at("/data/status").asText()).isEqualTo("SENT");
+        assertThat(sent.at("/data/targets/0/vendorCommandNo").asText()).isEqualTo(commandNo);
+        // vehicleId is the vendor's id from the device sync (9001), not our local device id or the terminal number.
+        verify(vendor).get(eq(s.tenantId()), eq("/command/propertiesQuery"), eq(Map.of("vehicleId", 9001L)), any());
+        assertThat(jdbc.queryForObject("SELECT vendor_command_no FROM dbo.command_targets WHERE tenant_id = ? AND command_id = ?",
+                String.class, s.tenantId(), commandId)).isEqualTo(commandNo);
+
+        vendorGet(s, "/command/getResult", VendorResult.success(new VendorDtos.CommandResult(commandNo, "SUCCESS",
+                json.readTree("{\"iccid\":\"8986001\",\"terminalModel\":\"JT808-X\",\"firmwareVersion\":\"v2.1\"}"),
+                0x0107, null, "vehicle-13", 9001L), null));
+        mvc.perform(get("/api/v1/commands/" + commandId).header("Authorization", s.bearer())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.data.targets[0].result.terminalModel").value("JT808-X"));
+        assertThat(jdbc.queryForObject("SELECT terminal_model FROM dbo.devices WHERE id = ?", String.class, ids[0]))
+                .isEqualTo("JT808-X");
+    }
+
+    @Test
+    void propertiesQueryKeepsPermissionTenantAndSingleDeviceRules() throws Exception {
+        Session owner = session("OPERATOR");
+        long[] ids = devices(owner);
+
+        Session noPermission = sessionWith("OPERATOR", "device.read");
+        postJson("/api/v1/commands", noPermission.token(), Map.of("type", "PROPERTIES_QUERY", "deviceIds", List.of(ids[0])))
+                .andExpect(status().isForbidden());
+
+        Session otherTenant = session("OPERATOR");
+        postJson("/api/v1/commands", otherTenant.token(), Map.of("type", "PROPERTIES_QUERY", "deviceIds", List.of(ids[0])))
+                .andExpect(status().isNotFound());
+
+        postJson("/api/v1/commands", owner.token(), Map.of("type", "PROPERTIES_QUERY", "deviceIds", List.of(ids[0], ids[1])))
+                .andExpect(status().isBadRequest());
+
+        verify(vendor, never()).get(anyLong(), eq("/command/propertiesQuery"), anyMap(), any());
     }
 
     // ---- 10.x fences ------------------------------------------------------------------------------------

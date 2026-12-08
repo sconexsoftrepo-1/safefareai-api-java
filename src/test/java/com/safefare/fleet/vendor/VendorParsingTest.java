@@ -127,6 +127,8 @@ class VendorParsingTest {
                         CommandType.LISTEN_IN, CommandType.REMOTE_OPERATE, CommandType.PASSTHROUGH);
     }
 
+    // Outcome strings are "Outcome[status=..., commandNo=..., failReason=...]".
+
     @Test
     void interpretsSuccessAndFailLists() throws Exception {
         JsonNode data = mapper.readTree("""
@@ -134,17 +136,109 @@ class VendorParsingTest {
                  "failList":[{"terminalNo":"23658452122","failMsg":"vehicle.not.permission"}]}""");
         Map<String, ?> outcomes = outcomes(CommandType.TEXT_MESSAGE, data,
                 "15924332470", "15929853720", "23658452122", "99999999999");
-        assertThat(outcomes.get("15924332470").toString()).contains("accepted=true", "commandNo=5fa9");
-        assertThat(outcomes.get("15929853720").toString()).contains("accepted=true", "commandNo=null");
-        assertThat(outcomes.get("23658452122").toString()).contains("accepted=false", "vehicle.not.permission");
-        assertThat(outcomes.get("99999999999").toString()).contains("accepted=false", "Not reported");
+        assertThat(outcomes.get("15924332470").toString()).contains("status=SENT", "commandNo=5fa9");
+        // A bare terminal number was accepted but carries no commandNo: untrackable, not a confirmed failure.
+        assertThat(outcomes.get("15929853720").toString()).contains("status=TIMEOUT", "commandNo=null", "cannot be tracked");
+        assertThat(outcomes.get("23658452122").toString()).contains("status=FAILED", "vehicle.not.permission");
+        assertThat(outcomes.get("99999999999").toString()).contains("status=FAILED", "Not reported");
     }
 
     @Test
     void propertiesQueryReturnsOneCommandNo() throws Exception {
         Map<String, ?> outcomes = outcomes(CommandType.PROPERTIES_QUERY,
                 mapper.readTree("{\"commandNo\":\"20f3c80a\"}"), "13600000003");
-        assertThat(outcomes.get("13600000003").toString()).contains("accepted=true", "commandNo=20f3c80a");
+        assertThat(outcomes.get("13600000003").toString()).contains("status=SENT", "commandNo=20f3c80a");
+    }
+
+    /** Accepted (code 200) without a commandNo: TIMEOUT with the untrackable reason, never FAILED. */
+    @Test
+    void propertiesQueryWithoutCommandNoIsUntrackable() throws Exception {
+        for (JsonNode data : new JsonNode[]{null, mapper.nullNode(), mapper.readTree("{}"),
+                mapper.readTree("{\"commandNo\":\"\"}"), mapper.readTree("{\"commandNo\":null}")}) {
+            assertThat(outcomes(CommandType.PROPERTIES_QUERY, data, "13600000003").get("13600000003").toString())
+                    .as(String.valueOf(data)).contains("status=TIMEOUT", "commandNo=null", "cannot be tracked");
+        }
+    }
+
+    /** The live vendor answers 8.1 with successList / failList instead of the documented {commandNo}. */
+    @Test
+    void propertiesQueryReadsCommandNoFromTheActualSuccessList() throws Exception {
+        JsonNode data = mapper.readTree("""
+                {"successList":[{"terminalNo":"71080050829","commandNo":"97433e17-f201-4af9-a430-360d36188476"}],
+                 "failList":[]}""");
+        assertThat(outcomes(CommandType.PROPERTIES_QUERY, data, "71080050829").get("71080050829").toString())
+                .contains("status=SENT", "commandNo=97433e17-f201-4af9-a430-360d36188476");
+    }
+
+    @Test
+    void propertiesQueryTakesTheCommandNoOfTheRequestedTerminalOnly() throws Exception {
+        JsonNode data = mapper.readTree("""
+                {"successList":[{"terminalNo":"11111111111","commandNo":"other-1"},
+                                {"terminalNo":"71080050829","commandNo":"mine"},
+                                {"terminalNo":"22222222222","commandNo":"other-2"}],
+                 "failList":[]}""");
+        assertThat(outcomes(CommandType.PROPERTIES_QUERY, data, "71080050829").get("71080050829").toString())
+                .contains("status=SENT", "commandNo=mine");
+        JsonNode othersOnly = mapper.readTree("""
+                {"successList":[{"terminalNo":"11111111111","commandNo":"other-1"}],"failList":[]}""");
+        assertThat(outcomes(CommandType.PROPERTIES_QUERY, othersOnly, "71080050829").get("71080050829").toString())
+                .contains("status=FAILED", "commandNo=null", "Not reported");
+    }
+
+    @Test
+    void propertiesQuerySuccessListWithoutUsableCommandNoIsUntrackable() throws Exception {
+        for (String data : new String[]{
+                "{\"successList\":[{\"terminalNo\":\"71080050829\"}],\"failList\":[]}",
+                "{\"successList\":[{\"terminalNo\":\"71080050829\",\"commandNo\":null}],\"failList\":[]}",
+                "{\"successList\":[{\"terminalNo\":\"71080050829\",\"commandNo\":\"  \"}],\"failList\":[]}",
+                "{\"successList\":[\"71080050829\"],\"failList\":[]}"}) {
+            assertThat(outcomes(CommandType.PROPERTIES_QUERY, mapper.readTree(data), "71080050829")
+                    .get("71080050829").toString()).as(data).contains("status=TIMEOUT", "commandNo=null", "cannot be tracked");
+        }
+        // Empty lists: the vendor did not accept this device at all.
+        assertThat(outcomes(CommandType.PROPERTIES_QUERY, mapper.readTree("{\"successList\":[],\"failList\":[]}"),
+                "71080050829").get("71080050829").toString()).contains("status=FAILED", "Not reported");
+    }
+
+    @Test
+    void propertiesQueryDeviceInFailListIsFailedWithTheVendorReason() throws Exception {
+        JsonNode withMsg = mapper.readTree("""
+                {"successList":[],"failList":[{"terminalNo":"71080050829","failMsg":"vehicle.offline"}]}""");
+        assertThat(outcomes(CommandType.PROPERTIES_QUERY, withMsg, "71080050829").get("71080050829").toString())
+                .contains("status=FAILED", "commandNo=null", "vehicle.offline");
+        JsonNode bare = mapper.readTree("{\"successList\":[],\"failList\":[\"71080050829\"]}");
+        assertThat(outcomes(CommandType.PROPERTIES_QUERY, bare, "71080050829").get("71080050829").toString())
+                .contains("status=FAILED", "commandNo=null", "Rejected by the vendor");
+        JsonNode inBoth = mapper.readTree("""
+                {"successList":[{"terminalNo":"71080050829","commandNo":"x"}],
+                 "failList":[{"terminalNo":"71080050829","failMsg":"vehicle.offline"}]}""");
+        assertThat(outcomes(CommandType.PROPERTIES_QUERY, inBoth, "71080050829").get("71080050829").toString())
+                .contains("status=FAILED", "vehicle.offline");
+    }
+
+    /** Every instruction: tracked SENT, confirmed FAILED, untrackable TIMEOUT. Nothing accepted stays untracked. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(CommandType.class)
+    void everyInstructionDistinguishesTrackedRejectedAndUntrackable(CommandType type) throws Exception {
+        String t = "13600000003";
+        assertThat(outcomes(type, mapper.readTree("{\"successList\":[{\"terminalNo\":\"" + t + "\",\"commandNo\":\"c1\"}],\"failList\":[]}"), t)
+                .get(t).toString()).contains("status=SENT", "commandNo=c1");
+        assertThat(outcomes(type, mapper.readTree("{\"successList\":[],\"failList\":[{\"terminalNo\":\"" + t + "\",\"failMsg\":\"device.offline\"}]}"), t)
+                .get(t).toString()).contains("status=FAILED", "device.offline");
+        assertThat(outcomes(type, mapper.readTree("{\"successList\":[],\"failList\":[\"" + t + "\"]}"), t)
+                .get(t).toString()).contains("status=FAILED", "Rejected by the vendor");
+        assertThat(outcomes(type, mapper.readTree("{\"successList\":[{\"terminalNo\":\"other\",\"commandNo\":\"c2\"}]}"), t)
+                .get(t).toString()).contains("status=FAILED", "Not reported");
+        for (JsonNode untrackable : new JsonNode[]{null, mapper.nullNode(), mapper.readTree("{}"),
+                mapper.readTree("{\"commandNo\":\"\"}"),
+                mapper.readTree("{\"successList\":[\"" + t + "\"]}"),
+                mapper.readTree("{\"successList\":[{\"terminalNo\":\"" + t + "\"}]}"),
+                mapper.readTree("{\"successList\":[{\"terminalNo\":\"" + t + "\",\"commandNo\":\" \"}]}")}) {
+            String o = outcomes(type, untrackable, t).get(t).toString();
+            assertThat(o).as(type + " " + untrackable).contains("status=TIMEOUT", "commandNo=null", "cannot be tracked",
+                    "check the device before sending it again");
+            assertThat(o).doesNotContain("status=SENT", "status=FAILED");
+        }
     }
 
     private Map<String, ?> outcomes(CommandType type, JsonNode data, String... terminals) throws Exception {

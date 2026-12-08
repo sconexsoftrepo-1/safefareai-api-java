@@ -13,6 +13,10 @@ import java.util.regex.Pattern;
  * <p>
  * Critical instructions act on the vehicle's power, fuel or firmware state, or open a microphone; they
  * need the {@code command.critical} permission and {@code confirm=true}.
+ * <p>
+ * Nested POST bodies are checked against the document by {@link CommandParams}. 8.25-8.28 only work on watch
+ * devices; the BFF has no reliable device-type data, so the vendor's failList decides. A tracked result that
+ * is still not final after 30 minutes becomes TIMEOUT for every instruction except {@link #FUEL_CALIBRATION}.
  */
 public enum CommandType {
 
@@ -44,15 +48,23 @@ public enum CommandType {
     /** text "8:00" or "-8:00". */
     TIMEZONE("8.16", "/command/timezoneSet", false, false, false, List.of("text"), List.of(),
             Map.of("text", "^-?\\d{1,2}:\\d{2}$")),
+    /**
+     * timeInterval only with workType 7 (seconds) or 9 (minutes), clockTime hh:mm:ss only with workType 8 (checked in
+     * {@link CommandParams}); smartModeParam "1555,1400,1600,1800;20" = up to 4 hhmm times and a duration in seconds.
+     */
     WORK_MODE("8.17", "/command/workModeCodeSet", false, false, false, List.of("workType"),
             List.of("timeInterval", "clockTime", "smartModeParam"),
-            Map.of("workType", "^([1-9]|1[0-2])$", "clockTime", "^\\d{2}:\\d{2}:\\d{2}$")),
+            Map.of("workType", "^([1-9]|1[0-2])$",
+                    "timeInterval", "^[1-9]\\d{0,8}$",
+                    "clockTime", "^([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d$",
+                    "smartModeParam", "^([01]\\d|2[0-3])[0-5]\\d(,([01]\\d|2[0-3])[0-5]\\d){0,3};\\d{1,9}$")),
     OUTPUT_CONTROL("8.18", "/command/outputControlSet", true, true, false, List.of("outputControlSet"),
             List.of("oilSetType"), Map.of()),
     BLUETOOTH("8.19", "/command/bluetoothSet", true, false, false, List.of("bluetoothSet"), List.of(), Map.of()),
     FUEL_CALIBRATION("8.20", "/command/fuelSet", true, false, false, List.of("scales"), List.of(), Map.of()),
-    TEMPERATURE_THRESHOLD("8.21", "/command/temperatureSet", true, false, false, List.of("temperatureParam"),
-            List.of("name"), Map.of()),
+    /** The 8.21 table marks name as required. */
+    TEMPERATURE_THRESHOLD("8.21", "/command/temperatureSet", true, false, false, List.of("name", "temperatureParam"),
+            List.of(), Map.of()),
     LOAD_CALIBRATION("8.22", "/command/loadSet", true, false, false, List.of("loadInfoList"), List.of(), Map.of()),
     AIN_CALIBRATION("8.23", "/command/ainSet", true, false, false, List.of("sensorReq"), List.of(), Map.of()),
     /** text: phone number the device calls back so the caller can listen in. */

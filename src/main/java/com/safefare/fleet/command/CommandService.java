@@ -53,7 +53,9 @@ public class CommandService {
                                  boolean confirm) {
     }
 
-    public record TargetDto(Long id, long deviceId, String terminalNo, @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"QUEUED", "SENT", "SUCCESS", "FAILED", "TIMEOUT"}) String status, String vendorCommandNo,
+    public record TargetDto(Long id, long deviceId, String terminalNo, @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"QUEUED", "SENT", "SUCCESS", "FAILED", "TIMEOUT"},
+            description = "FAILED = confirmed failure (vendor rejection or FAIL result). TIMEOUT = no confirmed result "
+                    + "(accepted without a commandNo, or no final result within 30 minutes); the device may have executed it.") String status, String vendorCommandNo,
                             String failReason, String vendorResult, Integer vendorCmdType, JsonNode result,
                             Instant sentAt, Instant finishedAt) {
     }
@@ -76,6 +78,11 @@ public class CommandService {
     private static final TypeReference<List<VendorDtos.CommandResult>> RESULTS = new TypeReference<>() { };
     private static final TypeReference<List<VendorDtos.PassThroughData>> PASS_THROUGH = new TypeReference<>() { };
     private static final Set<String> OPEN = Set.of("QUEUED", "SENT");
+    /**
+     * The only instruction whose non-final vendor result is not timed out after {@link #RESULT_TIMEOUT} (8.20 fuel
+     * calibration). Every other tracked instruction, including 8.21-8.23, follows the normal 30-minute rule.
+     */
+    static final CommandType NO_RESULT_TIMEOUT = CommandType.FUEL_CALIBRATION;
     private static final Pattern DIGITS = Pattern.compile("^\\d{1,9}$");
 
     private final VendorClient vendor;
@@ -144,14 +151,14 @@ public class CommandService {
 
         return tx.execute(s -> {
             Instant now = Times.now();
-            long accepted = outcomes.values().stream().filter(o -> o.accepted).count();
-            String status = accepted == 0 ? "FAILED" : accepted < devices.size() ? "PARTIAL" : "SENT";
+            long tracked = devices.stream().filter(d -> outcomes.get(d.getTerminalNo()).tracked()).count();
+            String status = tracked == 0 ? "FAILED" : tracked < devices.size() ? "PARTIAL" : "SENT";
             long id = commands.insertCommand(tenantId, actor.userId(), type.name(), type.vendorPath(), json(params),
-                    devices.size(), status, accepted == 0 ? now : null);
+                    devices.size(), status, tracked == 0 ? now : null);
             for (Device d : devices) {
                 Outcome o = outcomes.get(d.getTerminalNo());
                 commands.insertTarget(tenantId, id, d.getId(), d.getTerminalNo(), o.commandNo,
-                        o.accepted ? "SENT" : "FAILED", o.failReason, now, o.accepted ? null : now);
+                        o.status, o.failReason, now, o.tracked() ? null : now);
             }
             audit.record(tenantId, actor.userId(), "COMMAND_SEND", "COMMAND", id, null,
                     Map.of("type", type.name(), "deviceIds", req.deviceIds(), "params", params));
@@ -159,42 +166,70 @@ public class CommandService {
         });
     }
 
-    private record Outcome(boolean accepted, String commandNo, String failReason) {
+    /** Accepted by the vendor (code 200) but without a commandNo: the device may have executed it, the result is unknown. */
+    static final String UNTRACKABLE = "Accepted by the vendor without a commandNo, so the result cannot be tracked. "
+            + "The device may have executed it: check the device before sending it again";
+    /** Tracked target whose result stayed open (or was never returned) for RESULT_TIMEOUT. */
+    static final String NO_FINAL_RESULT = "No final result from the vendor within 30 minutes. "
+            + "The device may still have executed it: check the device before sending it again";
+    static final String REJECTED = "Rejected by the vendor";
+    static final String NOT_REPORTED = "Not reported by the vendor";
+
+    /**
+     * Per-device answer: SENT (tracked by commandNo), FAILED (the vendor rejected it or left it out of its lists)
+     * or TIMEOUT (accepted without a commandNo, see {@link #UNTRACKABLE}).
+     */
+    private record Outcome(String status, String commandNo, String failReason) {
+        static Outcome accepted(String commandNo) {
+            return commandNo != null ? new Outcome("SENT", commandNo, null) : new Outcome("TIMEOUT", null, UNTRACKABLE);
+        }
+
+        static Outcome failed(String reason) {
+            return new Outcome("FAILED", null, reason);
+        }
+
+        boolean tracked() {
+            return "SENT".equals(status);
+        }
     }
 
     /**
-     * Interprets the vendor answer. 8.1 returns {commandNo}; the others return successList / failList, whose
-     * entries are objects or (8.26-8.29 examples) bare terminal numbers. A null answer means accepted without
-     * tracking numbers; devices missing from non-null lists count as failed.
+     * Interprets the vendor answer, the same way for every instruction. The document shows successList
+     * [{terminalNo, commandNo}] / failList [{terminalNo, failMsg} or terminalNo] for 8.3-8.29 and {commandNo} for 8.1;
+     * the live vendor also answers 8.1 with the lists. A device in failList, or left out of the lists, is FAILED (a
+     * confirmed rejection). A device the vendor accepted without a usable commandNo (no data, a bare terminal number
+     * in successList, a missing or blank commandNo) is TIMEOUT: its result can only be read back by commandNo
+     * (8.2 / 8.4), so it would otherwise stay SENT forever.
      */
     Map<String, Outcome> outcomes(CommandType type, List<Device> devices, JsonNode data) {
         Map<String, Outcome> result = new HashMap<>();
-        if (data == null || data.isNull() || data.isMissingNode()) {
-            devices.forEach(d -> result.put(d.getTerminalNo(), new Outcome(true, null, null)));
-            return result;
-        }
-        if (type == CommandType.PROPERTIES_QUERY || (data.has("commandNo") && !data.has("successList"))) {
-            String no = text(data.get("commandNo"));
-            devices.forEach(d -> result.put(d.getTerminalNo(), new Outcome(true, no, null)));
+        boolean lists = data != null && (data.path("successList").isArray() || data.path("failList").isArray());
+        if (!lists) {
+            String no = data != null && data.isObject() ? text(data.get("commandNo")) : null;
+            devices.forEach(d -> result.put(d.getTerminalNo(), Outcome.accepted(no)));
             return result;
         }
         for (JsonNode n : iterable(data.get("successList"))) {
             String terminal = n.isTextual() ? n.asText() : text(n.get("terminalNo"));
             if (terminal != null) {
-                result.put(terminal, new Outcome(true, n.isObject() ? text(n.get("commandNo")) : null, null));
+                result.put(terminal, Outcome.accepted(n.isObject() ? text(n.get("commandNo")) : null));
             }
         }
         for (JsonNode n : iterable(data.get("failList"))) {
             String terminal = n.isTextual() ? n.asText() : text(n.get("terminalNo"));
             if (terminal != null) {
-                result.put(terminal, new Outcome(false, null, n.isObject() ? text(n.get("failMsg")) : "Rejected by the vendor"));
+                String msg = n.isObject() ? text(n.get("failMsg")) : null;
+                result.put(terminal, Outcome.failed(msg != null ? msg : REJECTED));
             }
         }
-        devices.forEach(d -> result.putIfAbsent(d.getTerminalNo(), new Outcome(false, null, "Not reported by the vendor")));
+        devices.forEach(d -> result.putIfAbsent(d.getTerminalNo(), Outcome.failed(NOT_REPORTED)));
         return result;
     }
 
-    /** Required keys present, unknown keys rejected, GET values scalar, documented formats enforced. */
+    /**
+     * Required keys present, unknown keys rejected, GET values scalar, documented formats enforced, then the
+     * instruction-specific rules of {@link CommandParams} (nested POST bodies, 8.17 combinations).
+     */
     static Map<String, Object> validate(CommandType type, Map<String, Object> params) {
         Map<String, Object> p = params == null ? Map.of() : params;
         for (String key : p.keySet()) {
@@ -224,7 +259,7 @@ public class CommandService {
             }
             clean.put(e.getKey(), v);
         }
-        return clean;
+        return CommandParams.check(type, clean);
     }
 
     // ---- read and refresh ---------------------------------------------------------------------------
@@ -240,7 +275,11 @@ public class CommandService {
      */
     public Sourced<CommandDto> get(long tenantId, long id, boolean refresh) {
         CommandRow command = commands.findCommand(tenantId, id).orElseThrow(() -> ApiException.notFound("Command"));
-        List<TargetRow> open = commands.targets(tenantId, id).stream()
+        List<TargetRow> all = commands.targets(tenantId, id);
+        if (refresh) {
+            closeUntrackable(tenantId, id, all);
+        }
+        List<TargetRow> open = all.stream()
                 .filter(t -> OPEN.contains(t.status()) && t.vendorCommandNo() != null).toList();
         if (!refresh || open.isEmpty()) {
             return Sourced.of(load(tenantId, id), DataSourceInfo.local(null, null));
@@ -267,6 +306,26 @@ public class CommandService {
                 () -> Local.of(load(tenantId, id), false, null));
     }
 
+    /**
+     * Rows stored as QUEUED / SENT without a vendor commandNo (before untrackable targets were closed at send time)
+     * can never be polled: they are closed as TIMEOUT, without asking the vendor.
+     */
+    private void closeUntrackable(long tenantId, long commandId, List<TargetRow> all) {
+        List<TargetRow> untrackable = all.stream()
+                .filter(t -> OPEN.contains(t.status()) && t.vendorCommandNo() == null).toList();
+        if (untrackable.isEmpty()) {
+            return;
+        }
+        tx.execute(s -> {
+            Instant now = Times.now();
+            for (TargetRow t : untrackable) {
+                commands.updateTargetResult(tenantId, t.id(), "TIMEOUT", null, null, null, UNTRACKABLE, now);
+            }
+            updateCommandStatus(tenantId, commandId, now);
+            return null;
+        });
+    }
+
     private void applyResults(long tenantId, CommandRow command, List<TargetRow> open,
                               List<VendorDtos.CommandResult> results, CommandType type) {
         Map<String, VendorDtos.CommandResult> byNo = results.stream().filter(r -> r.commandNo() != null)
@@ -274,17 +333,23 @@ public class CommandService {
         Instant now = Times.now();
         for (TargetRow t : open) {
             VendorDtos.CommandResult r = byNo.get(t.vendorCommandNo());
+            boolean expired = t.sentAt() != null && t.sentAt().plus(RESULT_TIMEOUT).isBefore(now);
             if (r == null) {
-                if (t.sentAt() != null && t.sentAt().plus(RESULT_TIMEOUT).isBefore(now)) {
-                    commands.updateTargetResult(tenantId, t.id(), "TIMEOUT", null, null, null, "No result from the vendor", now);
+                if (expired) {
+                    commands.updateTargetResult(tenantId, t.id(), "TIMEOUT", null, null, null, NO_FINAL_RESULT, now);
                 }
                 continue;
             }
             String vendorResult = r.result() == null ? null : r.result().trim().toUpperCase();
             String status = "SUCCESS".equals(vendorResult) ? "SUCCESS" : "FAIL".equals(vendorResult) ? "FAILED" : "SENT";
+            // A result that is still not final after RESULT_TIMEOUT ends as TIMEOUT, except for FUEL_CALIBRATION.
+            boolean timedOut = "SENT".equals(status) && expired && type != NO_RESULT_TIMEOUT;
+            if (timedOut) {
+                status = "TIMEOUT";
+            }
             commands.updateTargetResult(tenantId, t.id(), status, vendorResult, r.cmdType(),
                     r.resultResponse() == null || r.resultResponse().isNull() ? null : r.resultResponse().toString(),
-                    r.failResult(), "SENT".equals(status) ? null : now);
+                    timedOut ? NO_FINAL_RESULT : r.failResult(), "SENT".equals(status) ? null : now);
             if (type == CommandType.PROPERTIES_QUERY && "SUCCESS".equals(status)
                     && r.resultResponse() != null && r.resultResponse().isObject()) {
                 JsonNode p = r.resultResponse();
@@ -292,12 +357,18 @@ public class CommandService {
                         text(p.get("hardwareVersion")), text(p.get("firmwareVersion")), p.toString());
             }
         }
-        List<TargetRow> all = commands.targets(tenantId, command.id());
+        updateCommandStatus(tenantId, command.id(), now);
+    }
+
+    /** Command status from its targets; a TIMEOUT target counts like a FAILED one (no confirmed success). */
+    private void updateCommandStatus(long tenantId, long commandId, Instant now) {
+        List<TargetRow> all = commands.targets(tenantId, commandId);
         boolean anyOpen = all.stream().anyMatch(t -> OPEN.contains(t.status()));
         long ok = all.stream().filter(t -> "SUCCESS".equals(t.status())).count();
-        String status = anyOpen ? (all.stream().anyMatch(t -> "FAILED".equals(t.status())) ? "PARTIAL" : "SENT")
+        boolean anyClosedUnsuccessful = all.stream().anyMatch(t -> "FAILED".equals(t.status()) || "TIMEOUT".equals(t.status()));
+        String status = anyOpen ? (anyClosedUnsuccessful ? "PARTIAL" : "SENT")
                 : ok == all.size() ? "SUCCESS" : ok == 0 ? "FAILED" : "PARTIAL";
-        commands.updateCommandStatus(tenantId, command.id(), status, anyOpen ? null : now);
+        commands.updateCommandStatus(tenantId, commandId, status, anyOpen ? null : now);
     }
 
     // ---- 8.30 pass-through data ---------------------------------------------------------------------

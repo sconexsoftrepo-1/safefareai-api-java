@@ -113,8 +113,10 @@ public final class StatusCatalog {
                     "Currently produced: ALARM, AI_EVENT, SENSOR, GEOFENCE, DISPATCH, LEAVE, SWAP, SHIFT. Treat unknown values as SYSTEM. severity 1 (severe), 2 (moderate), 3 (general), 4 (notice)."),
             new StatusSet("COMMAND_STATUS", "CommandDto.status", List.of("PENDING", "SENT", "PARTIAL", "SUCCESS", "FAILED"),
                     List.of("SUCCESS", "FAILED"), List.of(),
-                    "Target status (CommandDto.targets[].status): QUEUED, SENT, SUCCESS, FAILED, TIMEOUT (no result after 30 min). "
-                            + "Refresh with GET /api/v1/commands/{id}?refresh=true."),
+                    "Target status (CommandDto.targets[].status): QUEUED, SENT (tracked by vendorCommandNo), SUCCESS, "
+                            + "FAILED (confirmed: the vendor rejected it or the device reported FAIL), TIMEOUT (no confirmed result: "
+                            + "accepted without a commandNo, or no final result within 30 min; the device may have executed it, "
+                            + "see failReason). Refresh with GET /api/v1/commands/{id}?refresh=true."),
             new StatusSet("VIDEO_EXPORT_STATUS", "ExportDto.status",
                     List.of("REQUESTED", "UPLOADING", "READY", "COPYING", "STORED", "FAILED", "EXPIRED"),
                     List.of("STORED", "FAILED", "EXPIRED"), List.of(), "Poll GET /api/v1/video/exports/{id} until READY or FAILED."),
