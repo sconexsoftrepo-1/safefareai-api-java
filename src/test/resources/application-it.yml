@@ -19,6 +19,9 @@ fleet:
   passenger-count:
     # The background stop-visit run would write outside the rolled-back test transaction.
     enabled: false
+  push:
+    # Never send real pushes from tests.
+    enabled: false
   dispatch-gps:
     # Tests call DispatchGpsService.runOnce inside their own transaction instead.
     enabled: false

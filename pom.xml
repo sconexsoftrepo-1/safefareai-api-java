@@ -22,6 +22,7 @@
         <springdoc.version>2.8.15</springdoc.version>
         <poi.version>5.3.0</poi.version>
         <openpdf.version>1.3.30</openpdf.version>
+        <firebase-admin.version>9.4.3</firebase-admin.version>
         <!-- Explicit Flyway runs read these; the password always comes from the environment. -->
         <flyway.locations>filesystem:src/main/resources/db/migration</flyway.locations>
         <flyway.url>jdbc:sqlserver://${env.SAFEFARE_DB_HOST}:1433;databaseName=${env.SAFEFARE_DB_NAME};encrypt=true;trustServerCertificate=${env.SAFEFARE_DB_TRUST_SERVER_CERT}</flyway.url>
@@ -68,6 +69,12 @@
             <groupId>com.github.librepdf</groupId>
             <artifactId>openpdf</artifactId>
             <version>${openpdf.version}</version>
+        </dependency>
+        <!-- Push notifications to the SafeFare Admin / Driver apps (FCM HTTP v1) -->
+        <dependency>
+            <groupId>com.google.firebase</groupId>
+            <artifactId>firebase-admin</artifactId>
+            <version>${firebase-admin.version}</version>
         </dependency>
         <dependency>
             <groupId>org.flywaydb</groupId>

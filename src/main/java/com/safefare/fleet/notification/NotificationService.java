@@ -7,8 +7,10 @@ import com.safefare.fleet.common.api.PageRequests;
 import com.safefare.fleet.common.error.ApiException;
 import com.safefare.fleet.common.persistence.Rows;
 import com.safefare.fleet.common.persistence.Times;
+import com.safefare.fleet.push.PushEvents;
 import com.safefare.fleet.reference.Severity;
 import com.safefare.fleet.security.AuthPrincipal;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -21,6 +23,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * In-app notifications (dbo.notifications, channel INAPP). Every user sees only their own notifications.
@@ -73,12 +76,20 @@ public class NotificationService {
                                    NotificationTab aiEvents, NotificationTab alarm) {
     }
 
+    /**
+     * Types never pushed to the Driver app: alarms are pushed to the Admin app as alerts (AlarmNotifier), and alarm,
+     * AI event and sensor notifications go to administrators, often in bursts.
+     */
+    private static final Set<String> NOT_PUSHED = Set.of(TYPE_ALARM, TYPE_AI_EVENT, TYPE_SENSOR);
+
     private final NamedParameterJdbcTemplate jdbc;
     private final ObjectMapper json;
+    private final ApplicationEventPublisher events;
 
-    public NotificationService(NamedParameterJdbcTemplate jdbc, ObjectMapper json) {
+    public NotificationService(NamedParameterJdbcTemplate jdbc, ObjectMapper json, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.json = json;
+        this.events = events;
     }
 
     /**
@@ -104,9 +115,10 @@ public class NotificationService {
             throw new IllegalArgumentException("Notification details are not serializable", e);
         }
         Instant now = Times.now();
-        jdbc.update("""
+        List<Long> ids = jdbc.queryForList("""
                 INSERT INTO dbo.notifications (tenant_id, user_id, type, severity, title, body, payload, ref_type, ref_id,
                                                channel, delivery, created_at, sent_at)
+                OUTPUT INSERTED.id
                 SELECT :tenantId, :userId, :type, :severity, :title, :body, :payload, :refType, :refId, 'INAPP', 'SENT', :now, :now
                  WHERE EXISTS (SELECT 1 FROM dbo.users WHERE id = :userId AND tenant_id = :tenantId)
                 """, new MapSqlParameterSource("tenantId", tenantId).addValue("userId", userId)
@@ -116,7 +128,12 @@ public class NotificationService {
                 .addValue("body", Rows.truncate(body, 1000), Types.VARCHAR)
                 .addValue("refType", refType, Types.VARCHAR)
                 .addValue("refId", refId == null ? null : refId.toString(), Types.VARCHAR)
-                .addValue("now", Times.utc(now), Types.TIMESTAMP));
+                .addValue("now", Times.utc(now), Types.TIMESTAMP), Long.class);
+        if (!ids.isEmpty() && !NOT_PUSHED.contains(type)) {
+            // Pushed to the user's SafeFare Driver app after this transaction commits.
+            events.publishEvent(new PushEvents.NotificationCreated(tenantId, userId, ids.get(0), type, severity,
+                    Rows.truncate(title, 200), Rows.truncate(body, 1000), refType, refId == null ? null : refId.toString()));
+        }
     }
 
     /** Active users of the tenant with one of the role codes. */

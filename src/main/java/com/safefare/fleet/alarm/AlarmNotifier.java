@@ -3,6 +3,8 @@ package com.safefare.fleet.alarm;
 import com.safefare.fleet.alarm.AlarmService.Kind;
 import com.safefare.fleet.common.persistence.Times;
 import com.safefare.fleet.notification.NotificationService;
+import com.safefare.fleet.push.PushEvents;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -18,6 +20,9 @@ import java.util.Map;
  * <p>Runs in the transaction that inserts the alarms, so an alarm and its notifications are committed together. Only
  * the first insert raises a notification: re-reading an alarm is an update, and if two readers race to insert the same
  * alarm, uq_alarms_vendor rolls one back along with its notifications.
+ *
+ * <p>The same recipients get a push on the SafeFare Admin app, sent after that transaction commits
+ * ({@link PushEvents.AlertsCreated}).
  */
 @Component
 public class AlarmNotifier {
@@ -29,10 +34,13 @@ public class AlarmNotifier {
 
     private final NotificationService notifications;
     private final AlarmAlertProperties props;
+    private final ApplicationEventPublisher events;
 
-    public AlarmNotifier(NotificationService notifications, AlarmAlertProperties props) {
+    public AlarmNotifier(NotificationService notifications, AlarmAlertProperties props,
+                         ApplicationEventPublisher events) {
         this.notifications = notifications;
         this.props = props;
+        this.events = events;
     }
 
     /** @return number of notifications created */
@@ -67,6 +75,10 @@ public class AlarmNotifier {
                 notifications.notify(tenantId, userId, type, a.severity(), title, body, "ALARM", a.alarmId(), details);
                 sent++;
             }
+        }
+        if (!recipients.isEmpty()) {
+            events.publishEvent(new PushEvents.AlertsCreated(tenantId,
+                    recent.stream().map(NewAlarm::alarmId).toList(), recipients));
         }
         return sent;
     }

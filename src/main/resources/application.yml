@@ -232,6 +232,20 @@ fleet:
     roles: ${FLEET_ALARM_ALERTS_ROLES:ADMIN,FLEET OWNER}
     # Older alarms are stored without a notification (historical reads, restart after an outage).
     max-age: ${FLEET_ALARM_ALERTS_MAX_AGE:30m}
+  push:
+    # Push notifications through Firebase Cloud Messaging (HTTP v1) to the SafeFare Admin and Driver apps. Without
+    # readable credentials the application still starts and logs a warning; pushes are then off.
+    enabled: ${FLEET_PUSH_ENABLED:true}
+    # Firebase service-account JSON (project safe-fare-ai). Never commit it. When empty, GOOGLE_APPLICATION_CREDENTIALS
+    # is used if that variable is set.
+    credentials-path: ${FIREBASE_CREDENTIALS_PATH:}
+    # Undelivered pushes are dropped after this, so stale alerts do not arrive much later.
+    ttl: ${FLEET_PUSH_TTL:60m}
+    # Alerts below this severity are not pushed (still stored and shown in the app): CRITICAL, MODERATE, GENERAL, NOTICE.
+    alert-min-severity: ${FLEET_PUSH_ALERT_MIN_SEVERITY:NOTICE}
+    # Sends run on this many background threads; when the queue is full, new pushes are dropped (logged).
+    threads: ${FLEET_PUSH_THREADS:2}
+    queue-capacity: ${FLEET_PUSH_QUEUE_CAPACITY:2000}
   sensor-alerts:
     # In-app notification (type SENSOR, previous and new value) when a sensor reading differs from the previous one.
     enabled: ${FLEET_SENSOR_ALERTS_ENABLED:true}

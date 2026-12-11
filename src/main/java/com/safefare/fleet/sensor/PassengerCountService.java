@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.safefare.fleet.alert.AlertSql;
 import com.safefare.fleet.notification.NotificationService;
+import com.safefare.fleet.push.PushEvents;
 import com.safefare.fleet.sensor.PassengerDtos.CapacityDto;
 import com.safefare.fleet.sensor.PassengerDtos.PassengerSummaryDto;
 import com.safefare.fleet.sensor.PassengerLedger.Row;
@@ -11,6 +12,7 @@ import com.safefare.fleet.sensor.PassengerRepository.Alert;
 import com.safefare.fleet.sensor.SensorRepository.DeviceRef;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -56,9 +58,12 @@ public class PassengerCountService {
     private final SensorChangeNotifier recipients;
     private final NotificationService notifications;
     private final ObjectMapper json;
+    private final ApplicationEventPublisher events;
 
     public PassengerCountService(PassengerRepository repo, PassengerCountProperties props,
-                                 SensorChangeNotifier recipients, NotificationService notifications, ObjectMapper json) {
+                                 SensorChangeNotifier recipients, NotificationService notifications, ObjectMapper json,
+                                 ApplicationEventPublisher events) {
+        this.events = events;
         this.repo = repo;
         this.props = props;
         this.recipients = recipients;
@@ -239,6 +244,10 @@ public class PassengerCountService {
         for (long userId : users) {
             notifications.notify(d.tenantId(), userId, NotificationService.TYPE_SENSOR, severity, title, body,
                     "DEVICE", d.id(), details);
+        }
+        if (alarmId != null) {
+            // Push to the SafeFare Admin app after commit, like vendor alarms (GET /api/v1/alerts/{alarmId}).
+            events.publishEvent(new PushEvents.AlertsCreated(d.tenantId(), List.of(alarmId), users));
         }
     }
 
