@@ -10,8 +10,11 @@ import com.safefare.fleet.common.persistence.Times;
 import com.safefare.fleet.dispatch.DispatchRepository;
 import com.safefare.fleet.driver.DriverRepository;
 import com.safefare.fleet.driver.DriverService.AssignmentDto;
+import com.safefare.fleet.monitor.MonitorService;
 import com.safefare.fleet.notification.NotificationService;
 import com.safefare.fleet.security.AuthPrincipal;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -32,18 +35,34 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Fleet Overview Dashboard (web and owner mobile) and Vehicle Detail Panel, computed from local data: device status
- * comes from dbo.device_latest_state (refreshed by GET /monitor/realtime), safety events from dbo.alarms, trips from
- * dbo.trips and dispatches. "Today" is the current UTC day.
+ * Fleet Overview Dashboard (web and owner mobile) and Vehicle Detail Panel. Device status comes from
+ * dbo.device_latest_state, refreshed live from the vendor (3.1, same call as GET /monitor/realtime) before the status
+ * cards are counted; safety events come from dbo.alarms, trips from dbo.trips and dispatches. "Today" is the current
+ * UTC day.
+ *
+ * <p>Status cards count only devices linked to the vendor (vendor_vehicle_id set), the same devices GET
+ * /monitor/realtime reports: an unlinked device (sample or not yet synced) can never have live data. Registered
+ * vehicles (dbo.vehicles) are counted separately; a vehicle takes the status of its linked device.
  */
 @Service
 public class DashboardService {
 
-    /** Status of a device: its latest state, with an expired service taking precedence. */
+    private static final Logger log = LoggerFactory.getLogger(DashboardService.class);
+
+    /** A state not refreshed for this long is no longer live (vendor unreachable or poller stopped): counted OFFLINE. */
+    static final Duration LIVE_MAX_AGE = Duration.ofMinutes(10);
+
+    /** States refreshed this recently (by the poller or another card) are not fetched from the vendor again. */
+    static final Duration REFRESH_SKIP_AGE = Duration.ofSeconds(30);
+
+    /** Devices whose state can be live: known to the vendor and not deleted (alias {@code d}). */
+    static final String LINKED = " d.deleted_at IS NULL AND d.vendor_vehicle_id IS NOT NULL ";
+
+    /** Status of a device: its latest state, with an expired service taking precedence and stale states offline. */
     static final String STATUS = """
             CASE WHEN ls.status_code = 4 OR (d.expires_at IS NOT NULL AND d.expires_at < :now) THEN 'EXPIRED'
                  WHEN ls.status_code IS NULL OR ls.status_code = 3 THEN 'NEVER_ONLINE'
-                 WHEN ls.status_code = 0 THEN 'OFFLINE'
+                 WHEN ls.status_code = 0 OR ls.received_at IS NULL OR ls.received_at < :stale THEN 'OFFLINE'
                  WHEN ls.status_code = 1 THEN 'DRIVING'
                  WHEN ls.status_code = 2 THEN 'PARKED'
                  ELSE 'IDLING' END
@@ -79,7 +98,20 @@ public class DashboardService {
                              int licencesExpiring30Days, long unreadNotifications) {
     }
 
-    public record OverviewDto(Instant generatedAt, VehicleCounts vehicles, ActiveTrips trips, SafetySummary safety,
+    /**
+     * Registered vehicles (dbo.vehicles). A vehicle is online when its linked GPS device is online; withoutDevice
+     * vehicles have no linked device and therefore no live status.
+     */
+    public record RegisteredVehicles(int total, int withDevice, int withoutDevice, int online, int offline, int driving,
+                                     int idling, int parked) {
+    }
+
+    /**
+     * {@code vehicles} counts the GPS devices (vendor "vehicles") with live status; {@code registeredVehicles} counts
+     * dbo.vehicles. {@code statusAsOf} is when the oldest counted device state was last received from the vendor.
+     */
+    public record OverviewDto(Instant generatedAt, Instant statusAsOf, VehicleCounts vehicles,
+                              RegisteredVehicles registeredVehicles, ActiveTrips trips, SafetySummary safety,
                               DeviceHealth health, Operations operations) {
     }
 
@@ -93,25 +125,92 @@ public class DashboardService {
     private final DriverRepository drivers;
     private final DispatchRepository dispatches;
     private final NotificationService notifications;
+    private final MonitorService monitor;
 
     public DashboardService(NamedParameterJdbcTemplate jdbc, AlertRepository alerts, DriverRepository drivers,
-                            DispatchRepository dispatches, NotificationService notifications) {
+                            DispatchRepository dispatches, NotificationService notifications, MonitorService monitor) {
         this.jdbc = jdbc;
         this.alerts = alerts;
         this.drivers = drivers;
         this.dispatches = dispatches;
         this.notifications = notifications;
+        this.monitor = monitor;
     }
 
-    @Transactional(readOnly = true)
+    /** Not transactional: the live refresh writes device states before the cards are read. */
     public OverviewDto overview(AuthPrincipal me) {
         long tenantId = me.tenantId();
-        return new OverviewDto(Times.now(), vehicles(tenantId), activeTrips(tenantId), safety(tenantId, null, null),
-                health(tenantId), operations(me));
+        refreshLive(tenantId);
+        return new OverviewDto(Times.now(), statusAsOf(tenantId), counts(tenantId), registeredVehicles(tenantId),
+                activeTrips(tenantId), safety(tenantId, null, null), healthCounts(tenantId), operations(me));
     }
 
-    @Transactional(readOnly = true)
+    /** Total Vehicles and Online/Offline Count of the vendor-linked devices, refreshed live first. */
     public VehicleCounts vehicles(long tenantId) {
+        refreshLive(tenantId);
+        return counts(tenantId);
+    }
+
+    /**
+     * Fetches the live state of the tenant's linked devices from the vendor (stored in dbo.device_latest_state), unless
+     * every state was refreshed within {@link #REFRESH_SKIP_AGE}. A vendor failure keeps the stored states, which turn
+     * OFFLINE once older than {@link #LIVE_MAX_AGE}. Platform users (tenant 0) see all tenants and are not refreshed.
+     */
+    void refreshLive(long tenantId) {
+        if (tenantId == 0) {
+            return;
+        }
+        Map<String, Object> r = jdbc.queryForMap("SELECT COUNT(*) AS n, MIN(COALESCE(ls.received_at, '19000101')) AS oldest"
+                + " FROM dbo.devices d LEFT JOIN dbo.device_latest_state ls ON ls.device_id = d.id"
+                + " WHERE d.tenant_id = :tenantId AND" + LINKED, new MapSqlParameterSource("tenantId", tenantId));
+        Instant oldest = Times.fromJdbc(r.get("oldest"));
+        if (Rows.count(r, "n") == 0
+                || (oldest != null && oldest.isAfter(Times.now().minus(REFRESH_SKIP_AGE)))) {
+            return;
+        }
+        try {
+            monitor.realtime(tenantId, null);
+        } catch (RuntimeException e) {
+            log.warn("Live status refresh failed for tenant {}, dashboard uses stored states: {}", tenantId, e.toString());
+        }
+    }
+
+    /** Oldest received_at among the counted (linked) devices that have reported at least once. */
+    private Instant statusAsOf(long tenantId) {
+        return Times.fromJdbc(jdbc.queryForObject("SELECT MIN(ls.received_at) FROM dbo.devices d"
+                + " JOIN dbo.device_latest_state ls ON ls.device_id = d.id"
+                + " WHERE (:tenantId = 0 OR d.tenant_id = :tenantId) AND" + LINKED,
+                new MapSqlParameterSource("tenantId", tenantId), Object.class));
+    }
+
+    /** Registered vehicles with the live status of their linked device (an online device wins over others). */
+    RegisteredVehicles registeredVehicles(long tenantId) {
+        Map<String, Object> r = jdbc.queryForMap("""
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN s.status IS NOT NULL THEN 1 ELSE 0 END) AS with_device,
+                       SUM(CASE WHEN s.status = 'DRIVING' THEN 1 ELSE 0 END) AS driving,
+                       SUM(CASE WHEN s.status = 'IDLING' THEN 1 ELSE 0 END) AS idling,
+                       SUM(CASE WHEN s.status = 'PARKED' THEN 1 ELSE 0 END) AS parked
+                FROM dbo.vehicles v
+                OUTER APPLY (SELECT TOP 1 x.status FROM (
+                """ + " SELECT " + STATUS + " AS status"
+                + " FROM dbo.devices d LEFT JOIN dbo.device_latest_state ls ON ls.device_id = d.id"
+                + " WHERE d.tenant_id = v.tenant_id AND d.vehicle_id = v.id AND" + LINKED + """
+                     ) x
+                     ORDER BY CASE x.status WHEN 'DRIVING' THEN 1 WHEN 'IDLING' THEN 2 WHEN 'PARKED' THEN 3 ELSE 4 END) s
+                WHERE (:tenantId = 0 OR v.tenant_id = :tenantId) AND v.deleted_at IS NULL
+                """, statusParams(tenantId));
+        int total = Rows.count(r, "total");
+        int withDevice = Rows.count(r, "with_device");
+        int driving = Rows.count(r, "driving");
+        int idling = Rows.count(r, "idling");
+        int parked = Rows.count(r, "parked");
+        int online = driving + idling + parked;
+        return new RegisteredVehicles(total, withDevice, total - withDevice, online, withDevice - online, driving, idling,
+                parked);
+    }
+
+    private VehicleCounts counts(long tenantId) {
         Map<String, Integer> c = statusCounts(tenantId);
         int driving = c.getOrDefault("DRIVING", 0);
         int idling = c.getOrDefault("IDLING", 0);
@@ -121,9 +220,9 @@ public class DashboardService {
                 driving, idling, parked);
     }
 
-    /** Fleet Status Distribution: every status with count and share of the fleet. */
-    @Transactional(readOnly = true)
+    /** Fleet Status Distribution: every status with count and share of the linked devices, refreshed live first. */
     public List<StatusSlice> statusDistribution(long tenantId) {
+        refreshLive(tenantId);
         Map<String, Integer> c = statusCounts(tenantId);
         int total = c.values().stream().mapToInt(Integer::intValue).sum();
         return STATUSES.stream().map(s -> {
@@ -182,9 +281,16 @@ public class DashboardService {
                 Rows.count(t, "severe"), Rows.count(t, "ai"), Rows.count(t, "routine"), new TreeMap<>(bySeverity), latest);
     }
 
-    /** Device Health Summary: connectivity, stale data, low battery and upcoming service / insurance / maintenance dates. */
-    @Transactional(readOnly = true)
+    /**
+     * Device Health Summary of the linked devices, refreshed live first: connectivity, stale data, low battery and
+     * upcoming service / insurance / maintenance dates.
+     */
     public DeviceHealth health(long tenantId) {
+        refreshLive(tenantId);
+        return healthCounts(tenantId);
+    }
+
+    private DeviceHealth healthCounts(long tenantId) {
         Instant now = Times.now();
         MapSqlParameterSource p = new MapSqlParameterSource("tenantId", tenantId)
                 .addValue("now", Times.utc(now), Types.TIMESTAMP)
@@ -198,9 +304,8 @@ public class DashboardService {
                        SUM(CASE WHEN d.insurance_due_at < :soon THEN 1 ELSE 0 END) AS insurance_soon,
                        SUM(CASE WHEN d.maintenance_due_at < :soon THEN 1 ELSE 0 END) AS maintenance_soon
                 FROM dbo.devices d LEFT JOIN dbo.device_latest_state ls ON ls.device_id = d.id
-                WHERE (:tenantId = 0 OR d.tenant_id = :tenantId) AND d.deleted_at IS NULL
-                """, p);
-        VehicleCounts v = vehicles(tenantId);
+                WHERE (:tenantId = 0 OR d.tenant_id = :tenantId) AND""" + LINKED, p);
+        VehicleCounts v = counts(tenantId);
         return new DeviceHealth(v.online(), v.offline(), v.neverOnline(), v.expired(), Rows.count(h, "stale"),
                 Rows.count(h, "low_battery"), Rows.count(h, "video"), Rows.count(h, "service_soon"),
                 Rows.count(h, "insurance_soon"), Rows.count(h, "maintenance_soon"));
@@ -238,8 +343,7 @@ public class DashboardService {
     @Transactional(readOnly = true)
     public VehicleSummaryDto vehicle(long tenantId, long deviceId) {
         Instant now = Times.now();
-        MapSqlParameterSource p = new MapSqlParameterSource("tenantId", tenantId).addValue("id", deviceId)
-                .addValue("now", Times.utc(now), Types.TIMESTAMP);
+        MapSqlParameterSource p = statusParams(tenantId).addValue("id", deviceId);
         Map<String, Object> row = jdbc.queryForList("""
                 SELECT d.id, d.name, d.terminal_no, d.vendor_vehicle_id, d.group_id, g.name AS group_name, d.sim_number,
                        d.plate_color, d.camera_count, d.frame_no, d.remark, d.activated_at, d.expires_at, d.insurance_due_at,
@@ -278,7 +382,7 @@ public class DashboardService {
         List<AlertRow> recent = alerts.search(tenantId, new AlertRepository.Query(now.minus(Duration.ofDays(30)), now.plusMillis(1),
                 null, null, null, List.of(deviceId), null, null, null, null, 1, 5)).getContent();
         DispatchRepository.Row dispatch = dispatches.search(tenantId, now.minus(Duration.ofHours(12)), now.plus(Duration.ofHours(24)),
-                List.of("IN_PROGRESS", "ACCEPTED", "ASSIGNED"), null, deviceId, 1, 1).stream().findFirst().orElse(null);
+                List.of("IN_PROGRESS", "ACCEPTED", "ASSIGNED"), null, deviceId, null, 1, 1).stream().findFirst().orElse(null);
         AssignmentDto driver = drivers.currentOfDevice(tenantId, deviceId, now).map(a -> new AssignmentDto(a.id(), a.deviceId(),
                 a.deviceName(), a.terminalNo(), a.driverId(), a.driverName(), a.assignedFrom(), a.assignedTo(), a.source(),
                 true)).orElse(null);
@@ -309,12 +413,20 @@ public class DashboardService {
         jdbc.queryForList("SELECT x.status, COUNT(*) AS n FROM (SELECT " + STATUS + """
                  AS status
                 FROM dbo.devices d LEFT JOIN dbo.device_latest_state ls ON ls.device_id = d.id
-                WHERE (:tenantId = 0 OR d.tenant_id = :tenantId) AND d.deleted_at IS NULL) x
+                WHERE (:tenantId = 0 OR d.tenant_id = :tenantId) AND""" + LINKED + """
+                ) x
                 GROUP BY x.status
-                """, new MapSqlParameterSource("tenantId", tenantId)
-                .addValue("now", Times.utc(Times.now()), Types.TIMESTAMP))
+                """, statusParams(tenantId))
                 .forEach(r -> counts.put(Rows.str(r, "status"), Rows.count(r, "n")));
         return counts;
+    }
+
+    /** Parameters of {@link #STATUS}: now (service expiry) and stale (states older than {@link #LIVE_MAX_AGE}). */
+    private static MapSqlParameterSource statusParams(long tenantId) {
+        Instant now = Times.now();
+        return new MapSqlParameterSource("tenantId", tenantId)
+                .addValue("now", Times.utc(now), Types.TIMESTAMP)
+                .addValue("stale", Times.utc(now.minus(LIVE_MAX_AGE)), Types.TIMESTAMP);
     }
 
     private static MapSqlParameterSource today(long tenantId, TimeRanges.Range today) {

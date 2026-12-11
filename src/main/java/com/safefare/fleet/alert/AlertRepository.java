@@ -3,6 +3,7 @@ package com.safefare.fleet.alert;
 import com.safefare.fleet.common.api.PageRequests;
 import com.safefare.fleet.common.persistence.Rows;
 import com.safefare.fleet.common.persistence.Times;
+import com.safefare.fleet.reference.Severity;
 import com.safefare.fleet.vendor.MediaUrls;
 import org.springframework.data.domain.Page;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -27,9 +28,23 @@ public class AlertRepository {
 
     public record AlertRow(long id, String vendorAlarmId, Instant alarmTime, Instant endedAt, long deviceId,
                            String deviceName, String terminalNo, int alarmTypeId, String alarmName, String kind,
-                           short severity, Float speedKmh, Double lat, Double lon, String address, Integer durationSeconds,
+                           short severity,
+                           @io.swagger.v3.oas.annotations.media.Schema(description = "Name of severity: 1 CRITICAL, 2 MODERATE, 3 GENERAL, 4 NOTICE",
+                                   allowableValues = {"CRITICAL", "MODERATE", "GENERAL", "NOTICE"}) String severityName,
+                           Float speedKmh, Double lat, Double lon, String address, Integer durationSeconds,
                            String mediaStatus, @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"NEW", "ACKNOWLEDGED", "IN_PROGRESS", "RESOLVED", "DISMISSED"}) String handlingStatus, String handlingOutcome, Long handledBy,
                            Instant handledAt, Long driverId, String driverName, Long assigneeUserId, String assigneeName) {
+
+        /** severityName is derived from severity. */
+        public AlertRow(long id, String vendorAlarmId, Instant alarmTime, Instant endedAt, long deviceId,
+                        String deviceName, String terminalNo, int alarmTypeId, String alarmName, String kind,
+                        short severity, Float speedKmh, Double lat, Double lon, String address, Integer durationSeconds,
+                        String mediaStatus, String handlingStatus, String handlingOutcome, Long handledBy,
+                        Instant handledAt, Long driverId, String driverName, Long assigneeUserId, String assigneeName) {
+            this(id, vendorAlarmId, alarmTime, endedAt, deviceId, deviceName, terminalNo, alarmTypeId, alarmName, kind,
+                    severity, Severity.name(severity), speedKmh, lat, lon, address, durationSeconds, mediaStatus,
+                    handlingStatus, handlingOutcome, handledBy, handledAt, driverId, driverName, assigneeUserId, assigneeName);
+        }
     }
 
     public record ActionRow(long id, String actionType, Long actorUserId, String actorName, Long assigneeUserId,

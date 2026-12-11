@@ -17,6 +17,7 @@ import com.safefare.fleet.common.persistence.Times;
 import com.safefare.fleet.reference.AlarmType;
 import com.safefare.fleet.reference.AlarmTypeRepository;
 import com.safefare.fleet.reference.ReferenceService;
+import com.safefare.fleet.reference.Severity;
 import com.safefare.fleet.vendor.MediaUrls;
 import com.safefare.fleet.vendor.VendorClient;
 import com.safefare.fleet.vendor.VendorFirst;
@@ -73,8 +74,21 @@ public class AlarmService {
 
     public record AlarmDto(Long id, String vendorAlarmId, Long deviceId, String terminalNo, String deviceName,
                            Integer alarmTypeId, String alarmName, Instant alarmTime, String vendorAlarmTime,
-                           Instant endedAt, Short severity, Float speedKmh, Double lat, Double lon,
+                           Instant endedAt, Short severity,
+                           @io.swagger.v3.oas.annotations.media.Schema(description = "Name of severity: 1 CRITICAL, 2 MODERATE, 3 GENERAL, 4 NOTICE; null when severity is null",
+                                   allowableValues = {"CRITICAL", "MODERATE", "GENERAL", "NOTICE"}) String severityName,
+                           Float speedKmh, Double lat, Double lon,
                            Integer durationSeconds, String videoUrl, String imageUrl, String handlingStatus) {
+
+        /** severityName is derived from severity. */
+        public AlarmDto(Long id, String vendorAlarmId, Long deviceId, String terminalNo, String deviceName,
+                        Integer alarmTypeId, String alarmName, Instant alarmTime, String vendorAlarmTime,
+                        Instant endedAt, Short severity, Float speedKmh, Double lat, Double lon,
+                        Integer durationSeconds, String videoUrl, String imageUrl, String handlingStatus) {
+            this(id, vendorAlarmId, deviceId, terminalNo, deviceName, alarmTypeId, alarmName, alarmTime, vendorAlarmTime,
+                    endedAt, severity, Severity.name(severity), speedKmh, lat, lon, durationSeconds, videoUrl, imageUrl,
+                    handlingStatus);
+        }
     }
 
     public record AlarmQuery(Kind kind, Instant from, Instant to, List<Integer> alarmTypeIds, List<Long> deviceIds,

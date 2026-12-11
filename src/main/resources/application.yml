@@ -189,13 +189,16 @@ fleet:
     # A sensor-vs-BMS difference of at least this many passengers raises a mismatch alert.
     mismatch-alert-threshold: ${FLEET_PASSENGER_COUNT_MISMATCH_ALERT_THRESHOLD:1}
   dispatch-gps:
-    # Automatic dispatch start (departure from the origin) and completion (arrival at the destination) from stored
-    # GPS (dbo.device_positions), plus linking of GPS trips to their dispatch (dbo.trips.dispatch_id). Only dispatches
-    # with origin and destination coordinates are started / completed automatically. Enable on one instance only.
+    # GPS evaluation of dispatches from stored positions (dbo.device_positions): departure / arrival detection,
+    # vendor trip association (dbo.dispatch_trip_segments) and stops between trips (dbo.dispatch_stops). GPS never
+    # starts or completes a dispatch: an arrival sets arrival_status DETECTED and asks the driver to confirm.
+    # Enable on one instance only.
     enabled: ${FLEET_DISPATCH_GPS_ENABLED:true}
     interval: ${FLEET_DISPATCH_GPS_INTERVAL:60s}
-    # Origin / destination zone radius when the dispatch has none, and the extra distance needed to count as "left".
+    # Origin zone radius and destination geofence radius when the dispatch has none, and the extra distance needed
+    # to count as "left".
     default-radius-m: ${FLEET_DISPATCH_GPS_DEFAULT_RADIUS_M:150}
+    destination-radius-m: ${FLEET_DISPATCH_GPS_DESTINATION_RADIUS_M:200}
     exit-hysteresis-m: ${FLEET_DISPATCH_GPS_EXIT_HYSTERESIS_M:50}
     moving-kmh: ${FLEET_DISPATCH_GPS_MOVING_KMH:5}
     # Departure: at the origin at least origin-min-presence (looking back origin-lookback for a parked vehicle), then
@@ -209,16 +212,18 @@ fleet:
     max-position-gap: ${FLEET_DISPATCH_GPS_MAX_POSITION_GAP:3m}
     # A departure counts from this long before the scheduled start.
     early-start-tolerance: ${FLEET_DISPATCH_GPS_EARLY_START_TOLERANCE:30m}
-    # Arrival: inside the destination zone at least this long.
-    arrival-dwell: ${FLEET_DISPATCH_GPS_ARRIVAL_DWELL:5m}
+    # Arrival: inside the destination zone at least this long (when the dispatch has no destinationDwellSeconds).
+    arrival-dwell: ${FLEET_DISPATCH_GPS_ARRIVAL_DWELL:120s}
     # No arrival this long after the scheduled end: gps_status NOT_REACHED, the dispatcher is notified.
     overdue-grace: ${FLEET_DISPATCH_GPS_OVERDUE_GRACE:6h}
-    # GPS times are still added this long after a manual completion.
+    # GPS times are still added this long after a completion.
     late-detection-grace: ${FLEET_DISPATCH_GPS_LATE_DETECTION_GRACE:6h}
-    # Statuses GPS may move to IN_PROGRESS (ASSIGNED = the driver never accepted).
-    auto-start-from: ${FLEET_DISPATCH_GPS_AUTO_START_FROM:ASSIGNED,ACCEPTED}
-    # GPS arrival moves IN_PROGRESS to COMPLETED (false: only system_completed_at is recorded).
-    auto-complete: ${FLEET_DISPATCH_GPS_AUTO_COMPLETE:true}
+    # Vendor trips and stops of a completed dispatch are re-associated this long after completion (late vendor data).
+    reconcile-window: ${FLEET_DISPATCH_GPS_RECONCILE_WINDOW:24h}
+    # Intervals between two trips shorter than min-stop are not stops. A vehicle that stayed within stop-radius-m of
+    # where it stopped is a STOP; one that moved further, or left no GPS evidence, is a TRACKING_GAP.
+    min-stop: ${FLEET_DISPATCH_GPS_MIN_STOP:2m}
+    stop-radius-m: ${FLEET_DISPATCH_GPS_STOP_RADIUS_M:150}
     max-dispatches-per-run: ${FLEET_DISPATCH_GPS_MAX_DISPATCHES_PER_RUN:500}
   alarm-alerts:
     # In-app notification (type AI_EVENT or ALARM) when a vendor alarm is stored for the first time.

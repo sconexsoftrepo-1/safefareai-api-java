@@ -43,7 +43,15 @@ public class ReferenceService {
     }
 
     public record AlarmTypeDto(Integer id, String code, String label, short category, short defaultSeverity,
+                               @io.swagger.v3.oas.annotations.media.Schema(description = "Name of defaultSeverity: 1 CRITICAL, 2 MODERATE, 3 GENERAL, 4 NOTICE",
+                                       allowableValues = {"CRITICAL", "MODERATE", "GENERAL", "NOTICE"}) String severityName,
                                boolean active) {
+
+        /** severityName is derived from defaultSeverity. */
+        public AlarmTypeDto(Integer id, String code, String label, short category, short defaultSeverity, boolean active) {
+            this(id, code, label, category, defaultSeverity, Severity.name(defaultSeverity), active);
+        }
+
         static AlarmTypeDto of(AlarmType a) {
             return new AlarmTypeDto(a.getId(), a.getCode(), a.getLabel(), a.getCategory(), a.getDefaultSeverity(), a.isActive());
         }
@@ -137,6 +145,23 @@ public class ReferenceService {
                 });
     }
 
+    /**
+     * As {@link #alarmTypes(long, Short, Boolean)}, keeping only the types whose defaultSeverity is in
+     * {@code severities} (1-4; null or empty = all severities).
+     */
+    public Sourced<List<AlarmTypeDto>> alarmTypes(long tenantId, Short category, Boolean active, List<Short> severities) {
+        if (severities == null || severities.isEmpty()) {
+            return alarmTypes(tenantId, category, active);
+        }
+        if (severities.stream().anyMatch(s -> s == null || s < 1 || s > 4)) {
+            throw new ApiException(ErrorCode.INVALID_VALUE, "severity must be between 1 and 4");
+        }
+        Set<Short> wanted = new HashSet<>(severities);
+        Sourced<List<AlarmTypeDto>> all = alarmTypes(tenantId, category, active);
+        List<AlarmTypeDto> kept = all.data().stream().filter(t -> wanted.contains(t.defaultSeverity())).toList();
+        return new Sourced<>(kept, (long) kept.size(), all.info());
+    }
+
     /** 5.7 with type 0 (all); category and active filters are applied to the stored rows. */
     public Sourced<List<AlarmTypeDto>> alarmTypes(long tenantId, Short category, Boolean active) {
         VendorResult<List<VendorDtos.AlarmType>> result =
@@ -146,12 +171,17 @@ public class ReferenceService {
                     upsertAlarmTypes(data);
                     return localAlarmTypes(category, active);
                 },
-                data -> data.stream().filter(a -> a.id() != null && a.type() != null)
-                        .filter(a -> category == null || a.type().shortValue() == category)
-                        .filter(a -> active == null || active)
-                        .map(a -> new AlarmTypeDto(a.id(), truncate(a.value(), MAX_CODE), truncate(a.label(), MAX_LABEL),
-                                a.type().shortValue(), (short) 3, true))
-                        .toList(),
+                data -> {
+                    // The vendor has no severity: use the stored value (default 3 for a type not stored yet).
+                    Map<Integer, AlarmType> stored = storedAlarmTypes(data);
+                    return data.stream().filter(a -> a.id() != null && a.type() != null)
+                            .filter(a -> category == null || a.type().shortValue() == category)
+                            .filter(a -> active == null || active)
+                            .map(a -> new AlarmTypeDto(a.id(), truncate(a.value(), MAX_CODE), truncate(a.label(), MAX_LABEL),
+                                    a.type().shortValue(),
+                                    stored.containsKey(a.id()) ? stored.get(a.id()).getDefaultSeverity() : (short) 3, true))
+                            .toList();
+                },
                 () -> {
                     List<AlarmTypeDto> local = localAlarmTypes(category, active);
                     return Local.of(local, local.isEmpty(), null);
@@ -246,6 +276,16 @@ public class ReferenceService {
     private List<ObjectTypeDto> localObjectTypes(Short category) {
         return objectTypes.search(category).stream()
                 .map(o -> new ObjectTypeDto(o.getId(), o.getName(), o.getCategory())).toList();
+    }
+
+    /** Stored alarm types of the vendor rows by id; empty when the database cannot be read. */
+    private Map<Integer, AlarmType> storedAlarmTypes(List<VendorDtos.AlarmType> data) {
+        try {
+            Set<Integer> ids = data.stream().map(VendorDtos.AlarmType::id).filter(Objects::nonNull).collect(Collectors.toSet());
+            return alarmTypes.findAllById(ids).stream().collect(Collectors.toMap(AlarmType::getId, Function.identity()));
+        } catch (RuntimeException e) {
+            return Map.of();
+        }
     }
 
     private List<AlarmTypeDto> localAlarmTypes(Short category, Boolean active) {

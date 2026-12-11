@@ -2,6 +2,7 @@ package com.safefare.fleet.dispatch;
 
 import com.safefare.fleet.audit.AuditService;
 import com.safefare.fleet.dispatch.DispatchRepository.Row;
+import com.safefare.fleet.journey.JourneyService;
 import com.safefare.fleet.monitor.TelemetryRepository;
 import com.safefare.fleet.notification.NotificationService;
 import org.slf4j.Logger;
@@ -15,11 +16,19 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * GPS-based automatic start / completion of dispatches (the dispatch is the Master Trip) and linking of the GPS trips
- * built by TripBuilder (dbo.trips.dispatch_id). Reads stored positions only (dbo.device_positions). Each run
- * re-evaluates every candidate from its stored positions, so late / delayed GPS points are picked up on a later run
- * and repeated runs change nothing. Detected times are GPS device times. All writes are guarded updates, so a driver
- * pressing Start / Complete at the same moment never loses or overwrites a timestamp.
+ * GPS evaluation of dispatches from stored positions (dbo.device_positions); it never changes a dispatch's status.
+ * <ul>
+ *   <li>Not started: departure progress only (gps_status AT_ORIGIN / DEPARTED). When the vehicle has left the origin
+ *       while the trip is not started, the driver is reminded once to start it.</li>
+ *   <li>In progress: the departure time is recorded (system_started_at); the destination arrival (inside the
+ *       destination radius for the dwell time, both per dispatch or the defaults 200 m / 120 s) sets arrivalStatus
+ *       DETECTED and asks the driver to Complete Trip or answer Not yet. Only the driver completes the dispatch.</li>
+ *   <li>Started and recently completed: the vendor trips and the stops between them are (re)associated
+ *       ({@link JourneyService#associate}), so late vendor data is picked up; the legacy trips.dispatch_id link is
+ *       kept for the master trip report.</li>
+ * </ul>
+ * Each run re-evaluates every candidate from its stored positions, so delayed GPS points are picked up later and
+ * repeated runs change nothing. All writes are guarded updates, so a driver action at the same moment is never lost.
  */
 @Service
 public class DispatchGpsService {
@@ -39,22 +48,25 @@ public class DispatchGpsService {
     private final NotificationService notifications;
     private final AuditService audit;
     private final TransactionTemplate tx;
+    private final JourneyService journeys;
 
     public DispatchGpsService(DispatchRepository dispatches, TelemetryRepository telemetry, DispatchGpsProperties props,
-                              NotificationService notifications, AuditService audit, TransactionTemplate tx) {
+                              NotificationService notifications, AuditService audit, TransactionTemplate tx,
+                              JourneyService journeys) {
         this.dispatches = dispatches;
         this.telemetry = telemetry;
         this.props = props;
         this.notifications = notifications;
         this.audit = audit;
         this.tx = tx;
+        this.journeys = journeys;
     }
 
     /** One run over every candidate dispatch; one failing dispatch does not stop the others. Returns changes. */
     public int runOnce(Instant now) {
         List<Row> candidates = dispatches.gpsCandidates(now.plus(props.earlyStartTolerance()),
                 now.minus(props.overdueGrace()), now.minus(props.overdueGrace()).minus(TRACKING_TAIL),
-                now.minus(props.lateDetectionGrace()), props.maxDispatchesPerRun());
+                now.minus(props.completedTail()), props.maxDispatchesPerRun());
         int changes = 0;
         for (Row d : candidates) {
             try {
@@ -67,7 +79,10 @@ public class DispatchGpsService {
         return changes;
     }
 
-    /** Evaluates one dispatch (call inside a transaction). Returns the number of state changes made. */
+    /**
+     * Evaluates one dispatch (call inside a transaction). Returns the number of GPS state changes made (departure,
+     * arrival, not reached); trip association is not counted.
+     */
     int evaluate(long tenantId, long dispatchId, Instant now) {
         Row d = dispatches.find(tenantId, dispatchId).orElse(null);
         if (d == null) {
@@ -83,6 +98,7 @@ public class DispatchGpsService {
 
     // ---- per status ---------------------------------------------------------------------------------
 
+    /** Departure progress only; the driver is reminded once when the vehicle left without the trip started. */
     private int notStarted(Row d, Instant now) {
         if (!d.hasGpsPoints()) {
             return 0;
@@ -93,102 +109,105 @@ public class DispatchGpsService {
             return 0;
         }
         DepartureDetector.Result dep = departure(d, windowStart, windowEnd, now);
-        if (dep.state() != DepartureDetector.State.DEPARTED) {
-            dispatches.setGpsStatus(d.tenantId(), d.id(), dep.state().name());
-            return 0;
+        boolean changed = dispatches.setGpsStatus(d.tenantId(), d.id(), dep.state().name());
+        if (changed && dep.state() == DepartureDetector.State.DEPARTED) {
+            log.info("Dispatch {} not started but device {} left the origin at {}", d.id(), d.deviceId(), dep.departedAt());
+            notifications.notify(d.tenantId(), d.driverUserId(), NotificationService.TYPE_DISPATCH, 2,
+                    "Start your trip: " + d.title(), d.deviceName() + " has left the origin; start your shift and trip",
+                    "DISPATCH", d.id(), Map.of("action", "START_TRIP", "departedAt", dep.departedAt()));
+            return 1;
         }
-        if (!props.autoStartFrom().contains(d.status())) {
-            return dispatches.recordSystemStart(d.tenantId(), d.id(), dep.departedAt()) ? 1 : 0;
-        }
-        if (dispatches.deviceBusyFor(d.tenantId(), d.deviceId(), d.id(), d.scheduledStart(), dep.departedAt())) {
-            log.info("GPS departure of dispatch {} ignored: device {} is on another dispatch", d.id(), d.deviceId());
-            dispatches.setGpsStatus(d.tenantId(), d.id(), "AT_ORIGIN");
-            return 0;
-        }
-        if (!dispatches.gpsStart(d.tenantId(), d.id(), props.autoStartFrom(), dep.departedAt())) {
-            return 0; // the driver started it meanwhile, or another run did
-        }
-        log.info("Dispatch {} auto-started from GPS at {} (device {}, was {})", d.id(), dep.departedAt(),
-                d.deviceId(), d.status());
-        audit.record(d.tenantId(), null, "DISPATCH_GPS_START", "DISPATCH", d.id(), Map.of("status", d.status()),
-                Map.of("status", "IN_PROGRESS", "systemStartedAt", dep.departedAt().toString(), "startMethod", "GPS_AUTO"));
-        notifications.notify(d.tenantId(), d.createdBy(), NotificationService.TYPE_DISPATCH, 3,
-                "Trip started (GPS): " + d.title(), d.deviceName() + " left the origin at " + dep.departedAt(),
-                "DISPATCH", d.id());
-        notifications.notify(d.tenantId(), d.driverUserId(), NotificationService.TYPE_DISPATCH, 3,
-                "Trip started: " + d.title(), "Your trip was started automatically when the vehicle left the origin",
-                "DISPATCH", d.id());
-        // The same positions may already contain the arrival (late data): continue with the started dispatch.
-        return 1 + dispatches.find(d.tenantId(), d.id()).map(x -> inProgress(x, now)).orElse(0);
+        return 0;
     }
 
     private int inProgress(Row d, Instant now) {
         int changes = 0;
         if (d.systemStartedAt() == null && d.hasGpsPoints()) {
-            changes += lateSystemStart(d, now);
+            changes += systemStart(d, now);
             d = dispatches.find(d.tenantId(), d.id()).orElse(d);
         }
-        Instant start = d.journeyStart() != null ? d.journeyStart() : d.scheduledStart();
-        if (!d.hasGpsPoints()) {
-            link(d, start, now, now);
-            return changes;
+        Instant start = coverageStart(d);
+        if (d.destinationLat() != null && d.destinationLon() != null) {
+            changes += arrival(d, start, now);
         }
-        ArrivalDetector.Result arr = ArrivalDetector.detect(points(d, start, now), zone(d.destinationLat(),
-                d.destinationLon(), d.destinationRadiusM()), now, props);
+        associate(d, start, now, now);
+        return changes;
+    }
+
+    /**
+     * Destination arrival from the start of coverage (after a Not yet: from the answer, so only a new arrival after
+     * leaving the destination counts). Asks the driver once per detected arrival; never completes the dispatch.
+     */
+    private int arrival(Row d, Instant start, Instant now) {
+        if ("DETECTED".equals(d.arrivalStatus())) {
+            return 0;
+        }
+        Instant from = "NOT_YET".equals(d.arrivalStatus()) && d.arrivalRespondedAt() != null
+                ? max(start, d.arrivalRespondedAt()) : start;
+        Duration dwell = d.destinationDwellSeconds() == null ? props.arrivalDwell()
+                : Duration.ofSeconds(d.destinationDwellSeconds());
+        ArrivalDetector.Result arr = ArrivalDetector.detect(points(d, from, now),
+                zone(d.destinationLat(), d.destinationLon(), d.destinationRadiusM(), props.destinationRadiusM()), now,
+                dwell, props.movingKmh());
         switch (arr.state()) {
             case ARRIVED -> {
-                boolean moved = props.autoComplete() && dispatches.gpsComplete(d.tenantId(), d.id(), arr.enteredAt());
-                if (moved) {
-                    log.info("Dispatch {} auto-completed from GPS at {} (device {})", d.id(), arr.enteredAt(), d.deviceId());
-                    audit.record(d.tenantId(), null, "DISPATCH_GPS_COMPLETE", "DISPATCH", d.id(),
-                            Map.of("status", "IN_PROGRESS"), Map.of("status", "COMPLETED",
-                                    "systemCompletedAt", arr.enteredAt().toString(), "completionMethod", "GPS_AUTO"));
-                    notifications.notify(d.tenantId(), d.createdBy(), NotificationService.TYPE_DISPATCH, 3,
-                            "Trip completed (GPS): " + d.title(),
-                            d.deviceName() + " reached the destination at " + arr.enteredAt(), "DISPATCH", d.id());
-                    changes++;
-                } else if (dispatches.recordSystemCompletion(d.tenantId(), d.id(), arr.enteredAt())) {
-                    changes++;
+                if (!dispatches.recordArrival(d.tenantId(), d.id(), arr.enteredAt())) {
+                    return 0;
                 }
-                link(d, start, arr.enteredAt(), now);
+                log.info("Dispatch {} arrival detected at {} (device {}); waiting for the driver", d.id(),
+                        arr.enteredAt(), d.deviceId());
+                audit.record(d.tenantId(), null, "DISPATCH_ARRIVAL_DETECTED", "DISPATCH", d.id(),
+                        Map.of("arrivalStatus", String.valueOf(d.arrivalStatus())),
+                        Map.of("arrivalStatus", "DETECTED", "arrivalDetectedAt", arr.enteredAt()));
+                notifications.notify(d.tenantId(), d.driverUserId(), NotificationService.TYPE_DISPATCH, 2,
+                        "You have reached the destination: " + d.title(),
+                        "Complete the trip, or choose Not yet if you are not done", "DISPATCH", d.id(),
+                        Map.of("action", "CONFIRM_ARRIVAL", "options", List.of("COMPLETE_TRIP", "NOT_YET"),
+                                "arrivalDetectedAt", arr.enteredAt()));
+                notifications.notify(d.tenantId(), d.createdBy(), NotificationService.TYPE_DISPATCH, 3,
+                        "Arrived at destination: " + d.title(), d.deviceName() + " reached the destination at "
+                                + arr.enteredAt() + "; waiting for the driver to complete", "DISPATCH", d.id());
+                return 1;
             }
             case ARRIVING -> {
                 dispatches.setGpsStatus(d.tenantId(), d.id(), "ARRIVING");
-                link(d, start, now, now);
+                return 0;
             }
-            case NONE -> {
+            default -> {
                 if (now.isAfter(d.scheduledEnd().plus(props.overdueGrace()))) {
                     if (dispatches.setGpsStatus(d.tenantId(), d.id(), "NOT_REACHED")) {
                         log.info("Dispatch {} did not reach the destination by {}", d.id(),
                                 d.scheduledEnd().plus(props.overdueGrace()));
                         notifications.notify(d.tenantId(), d.createdBy(), NotificationService.TYPE_DISPATCH, 2,
                                 "Destination not reached: " + d.title(), d.deviceName()
-                                        + " has not reached the destination; complete the trip manually",
+                                        + " has not reached the destination; the driver can still complete the trip",
                                 "DISPATCH", d.id());
-                        changes++;
+                        return 1;
                     }
                 } else if (d.systemStartedAt() != null) {
                     dispatches.setGpsStatus(d.tenantId(), d.id(), "DEPARTED");
                 }
-                link(d, start, now, now);
+                return 0;
             }
         }
-        return changes;
     }
 
-    /** Completed (by the driver or GPS) recently: add missing GPS times, keep the GPS trip links current. */
+    /** Completed recently: add missing GPS times, keep the trip association current (late vendor data). */
     private int completed(Row d, Instant now) {
         int changes = 0;
         if (d.hasGpsPoints()) {
             if (d.systemStartedAt() == null) {
-                changes += lateSystemStart(d, now);
+                changes += systemStart(d, now);
                 d = dispatches.find(d.tenantId(), d.id()).orElse(d);
             }
             if (d.systemCompletedAt() == null && d.completedAt() != null) {
-                Instant start = d.journeyStart() != null ? d.journeyStart() : d.scheduledStart();
+                Instant start = coverageStart(d);
                 Instant until = min(now, d.completedAt().plus(props.lateDetectionGrace()));
+                Duration dwell = d.destinationDwellSeconds() == null ? props.arrivalDwell()
+                        : Duration.ofSeconds(d.destinationDwellSeconds());
                 ArrivalDetector.Result arr = ArrivalDetector.detect(points(d, start, until),
-                        zone(d.destinationLat(), d.destinationLon(), d.destinationRadiusM()), until, props);
+                        zone(d.destinationLat(), d.destinationLon(), d.destinationRadiusM(), props.destinationRadiusM()),
+                        until, dwell, props.movingKmh());
                 if (arr.state() == ArrivalDetector.State.ARRIVED
                         && dispatches.recordSystemCompletion(d.tenantId(), d.id(), arr.enteredAt())) {
                     changes++;
@@ -196,14 +215,14 @@ public class DispatchGpsService {
                 d = dispatches.find(d.tenantId(), d.id()).orElse(d);
             }
         }
-        Instant start = d.journeyStart() != null ? d.journeyStart() : d.scheduledStart();
-        Instant end = d.journeyEnd() != null ? d.journeyEnd() : now;
-        link(d, start, end, now);
+        Instant start = coverageStart(d);
+        Instant end = d.coverageEnd() != null ? d.coverageEnd() : now;
+        associate(d, start, end, now);
         return changes;
     }
 
-    /** Started by the driver: the GPS departure is still recorded as system_started_at. */
-    private int lateSystemStart(Row d, Instant now) {
+    /** The GPS departure of a started dispatch, recorded as system_started_at (the driver's start is kept). */
+    private int systemStart(Row d, Instant now) {
         Instant windowStart = d.scheduledStart().minus(props.earlyStartTolerance());
         Instant windowEnd = d.scheduledEnd().plus(props.overdueGrace());
         DepartureDetector.Result dep = departure(d, windowStart, windowEnd, now);
@@ -213,17 +232,23 @@ public class DispatchGpsService {
 
     // ---- helpers ------------------------------------------------------------------------------------
 
-    private DepartureDetector.Result departure(Row d, Instant windowStart, Instant windowEnd, Instant now) {
-        List<GpsPoint> points = points(d, windowStart.minus(props.originLookback()), min(now, windowEnd));
-        return DepartureDetector.detect(points, zone(d.originLat(), d.originLon(), d.originRadiusM()), windowStart,
-                windowEnd, props);
-    }
-
-    private void link(Row d, Instant start, Instant end, Instant now) {
+    private void associate(Row d, Instant start, Instant end, Instant now) {
+        journeys.associate(d, now);
         if (end.isBefore(start)) {
             end = start;
         }
         dispatches.linkTrips(d.tenantId(), d.id(), d.deviceId(), start.minus(LINK_PAD), end.plus(LINK_PAD), now);
+    }
+
+    /** Reporting coverage starts at the driver's Start Trip (scheduled start when never started). */
+    private static Instant coverageStart(Row d) {
+        return d.coverageStart() != null ? d.coverageStart() : d.scheduledStart();
+    }
+
+    private DepartureDetector.Result departure(Row d, Instant windowStart, Instant windowEnd, Instant now) {
+        List<GpsPoint> points = points(d, windowStart.minus(props.originLookback()), min(now, windowEnd));
+        return DepartureDetector.detect(points, zone(d.originLat(), d.originLon(), d.originRadiusM(),
+                props.defaultRadiusM()), windowStart, windowEnd, props);
     }
 
     private List<GpsPoint> points(Row d, Instant from, Instant to) {
@@ -238,11 +263,15 @@ public class DispatchGpsService {
         return rows.stream().map(r -> new GpsPoint(r.deviceTime(), r.lat(), r.lon(), r.speedKmh())).toList();
     }
 
-    private GpsZone zone(double lat, double lon, Integer radiusM) {
-        return new GpsZone(lat, lon, radiusM == null ? props.defaultRadiusM() : radiusM, props.exitHysteresisM());
+    private GpsZone zone(double lat, double lon, Integer radiusM, int defaultRadiusM) {
+        return new GpsZone(lat, lon, radiusM == null ? defaultRadiusM : radiusM, props.exitHysteresisM());
     }
 
     private static Instant min(Instant a, Instant b) {
         return a.isBefore(b) ? a : b;
+    }
+
+    private static Instant max(Instant a, Instant b) {
+        return a.isAfter(b) ? a : b;
     }
 }

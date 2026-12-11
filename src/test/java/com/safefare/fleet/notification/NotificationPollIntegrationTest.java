@@ -85,6 +85,9 @@ class NotificationPollIntegrationTest extends RbacTestSupport {
         assertThat(item.at("/title").asText()).startsWith("AP29Z0001:");
         assertThat(item.at("/read").asBoolean()).isFalse();
         assertThat(item.at("/severity").asInt()).isEqualTo(2);
+        assertThat(item.at("/severityName").asText()).isEqualTo("MODERATE");
+        assertThat(tab.at("/unreadBySeverity/MODERATE").asLong()).isEqualTo(1);
+        assertThat(tab.at("/unreadBySeverity/CRITICAL").asLong()).isZero();
         assertThat(item.at("/refType").asText()).isEqualTo("ALARM");
         assertThat(item.at("/details/vendorAlarmTime").asText()).isEqualTo(time);
         assertThat(item.at("/details/alarmId").asText()).isEqualTo(item.at("/refId").asText());
@@ -105,6 +108,25 @@ class NotificationPollIntegrationTest extends RbacTestSupport {
         assertThat(data.at("/aiEvents/unread").asLong()).isZero();
         assertThat(data.at("/alarm/unread").asLong()).isEqualTo(1);
         assertThat(data.at("/alarm/items/0/title").asText()).isEqualTo("AP29Z0001:IT Storage Failure");
+        assertThat(data.at("/unreadBySeverity/GENERAL").asLong()).isEqualTo(1);
+        assertThat(data.at("/alarm/unreadBySeverity/GENERAL").asLong()).isEqualTo(1);
+        assertThat(data.at("/aiEvents/unreadBySeverity/GENERAL").asLong()).isZero();
+    }
+
+    @Test
+    void severityOneIsNamedCriticalOnTheAlarmAndItsNotification() throws Exception {
+        type(ADAS_TYPE, "IT_PC", "Pedestrian Collision", (short) 2, (short) 1);
+        stubAi(adas("1717013641667051526", TERMINAL, ADAS_TYPE, minutesAgo(1)));
+
+        AlarmService.AlarmDto alarm = pollVendor(Kind.AI).get(0);
+
+        assertThat(alarm.severity()).isEqualTo((short) 1);
+        assertThat(alarm.severityName()).isEqualTo("CRITICAL");
+        JsonNode data = poll(admin.token()).at("/data");
+        assertThat(data.at("/aiEvents/items/0/severityName").asText()).isEqualTo("CRITICAL");
+        assertThat(data.at("/unreadBySeverity/CRITICAL").asLong()).isEqualTo(1);
+        get_("/api/v1/notifications?type=AI_EVENT", admin.token()).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].severityName").value("CRITICAL"));
     }
 
     @Test
@@ -160,10 +182,10 @@ class NotificationPollIntegrationTest extends RbacTestSupport {
     }
 
     /** What VendorPoller does for each alarm kind. */
-    private void pollVendor(Kind kind) {
+    private List<AlarmService.AlarmDto> pollVendor(Kind kind) {
         Instant to = Instant.now();
-        alarms.search(admin.tenantId(), new AlarmQuery(kind, to.minus(Duration.ofHours(1)), to, null,
-                List.of(device.getId()), 1, 100));
+        return alarms.search(admin.tenantId(), new AlarmQuery(kind, to.minus(Duration.ofHours(1)), to, null,
+                List.of(device.getId()), 1, 100)).data().getContent();
     }
 
     private void stubAi(VendorDtos.AdasAlarm... data) {

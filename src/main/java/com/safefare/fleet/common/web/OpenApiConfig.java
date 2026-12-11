@@ -71,8 +71,10 @@ public class OpenApiConfig {
             401 missing or expired token, 403 missing permission, 404 not found (also for records of another tenant), \
             409 conflict or transition not allowed, 502/503/504 vendor or database problems, 500 unexpected.
 
-            **Times.** All instants are ISO-8601 UTC. Ranges are `[from, to)`: `from` inclusive, `to` exclusive; a \
-            missing `to` means now. Plain dates are UTC dates.
+            **Times.** Every instant in a response is ISO-8601 with the fleet zone's offset (`fleet.api.time-zone`, \
+            default Asia/Kolkata), e.g. `2026-11-30T09:15:00+05:30`: the same instant as the UTC value. Requests may \
+            send `Z` or any offset. Ranges are `[from, to)`: `from` inclusive, `to` exclusive; a missing `to` means \
+            now. Plain dates and per-day defaults such as "today" are UTC dates.
 
             **Paging.** `pageNumber` starts at 1; `pageSize` 1-100 (default 20); `total` counts all matching records.
 

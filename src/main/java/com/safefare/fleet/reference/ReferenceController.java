@@ -49,10 +49,15 @@ public class ReferenceController {
         return listed(reference.objectTypes(CurrentUser.tenantId(), category));
     }
 
+    /**
+     * Alarm dictionary. severity (optional, repeatable or comma-separated, 1-4): only types with that default
+     * severity, e.g. severity=1 for CRITICAL names, severity=1,2 for CRITICAL and MODERATE.
+     */
     @GetMapping("/alarm-types")
     public ApiResponse<List<AlarmTypeDto>> alarmTypes(@RequestParam(required = false) @Min(1) @Max(5) Short category,
-                                                      @RequestParam(required = false) Boolean active) {
-        return listed(reference.alarmTypes(CurrentUser.tenantId(), category, active));
+                                                      @RequestParam(required = false) Boolean active,
+                                                      @RequestParam(required = false) List<Short> severity) {
+        return listed(reference.alarmTypes(CurrentUser.tenantId(), category, active, severity));
     }
 
     /** Valid status values, allowed transitions with side effects, and the time / paging conventions. */

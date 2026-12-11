@@ -19,6 +19,7 @@ public final class CurrentUser {
         throw new ApiException(ErrorCode.UNAUTHENTICATED);
     }
 
+
     /** The caller's tenant (for the Safe-Fare Admin: the selected tenant, required). */
     public static long tenantId() {
         return get().tenantId();

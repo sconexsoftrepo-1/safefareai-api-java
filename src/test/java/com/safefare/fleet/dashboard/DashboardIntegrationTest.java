@@ -30,11 +30,22 @@ class DashboardIntegrationTest extends OperationsTestBase {
         driving = device(s, "Hyd Bus 1");
         parked = device(s, "Hyd Bus 2");
         Device offline = device(s, "Hyd Bus 3");
-        device(s, "Hyd Bus 4"); // never reported
+        Device never = device(s, "Hyd Bus 4"); // never reported
+        // Status cards count vendor-linked devices only (the devices GET /monitor/realtime reports).
+        jdbc.update("UPDATE dbo.devices SET vendor_vehicle_id = id + 7000000 WHERE id IN (?, ?, ?, ?)",
+                driving.getId(), parked.getId(), offline.getId(), never.getId());
         Instant now = now();
         latest(s, driving.getId(), 1, 80, now);
         latest(s, parked.getId(), 2, 60, now);
         latest(s, offline.getId(), 0, 10, now.minus(Duration.ofDays(2)));
+        // A sample device with an old "driving" state but no vendor link: never counted.
+        Device sample = device(s, "Sample Bus");
+        latest(s, sample.getId(), 1, 90, now.minus(Duration.ofDays(30)));
+        // Registered vehicles: one linked to the driving device, one without a device.
+        long withDevice = jdbc.queryForObject("INSERT INTO dbo.vehicles (tenant_id, vehicle_number) OUTPUT inserted.id"
+                + " VALUES (?, 'TS09IT0001')", Long.class, s.tenantId());
+        jdbc.update("INSERT INTO dbo.vehicles (tenant_id, vehicle_number) VALUES (?, 'TS09IT0002')", s.tenantId());
+        jdbc.update("UPDATE dbo.devices SET vehicle_id = ? WHERE id = ?", withDevice, driving.getId());
 
         Instant tripStart = now.minus(Duration.ofMinutes(20));
         openTrip = trip(s, driving.getId(), null, tripStart, null, 12);
@@ -52,6 +63,12 @@ class DashboardIntegrationTest extends OperationsTestBase {
         assertThat(o.at("/vehicles/online").asInt()).isEqualTo(2);
         assertThat(o.at("/vehicles/offline").asInt()).isEqualTo(1);
         assertThat(o.at("/vehicles/neverOnline").asInt()).isEqualTo(1);
+        assertThat(o.at("/registeredVehicles/total").asInt()).isEqualTo(2);
+        assertThat(o.at("/registeredVehicles/withDevice").asInt()).isEqualTo(1);
+        assertThat(o.at("/registeredVehicles/withoutDevice").asInt()).isEqualTo(1);
+        assertThat(o.at("/registeredVehicles/online").asInt()).isEqualTo(1);
+        assertThat(o.at("/registeredVehicles/driving").asInt()).isEqualTo(1);
+        assertThat(o.at("/statusAsOf").isMissingNode() || o.at("/statusAsOf").isNull()).isFalse();
         assertThat(o.at("/trips/tripsInProgress").asInt()).isEqualTo(1);
         assertThat(o.at("/safety/total").asInt()).isEqualTo(1);
         assertThat(o.at("/safety/open").asInt()).isEqualTo(1);
@@ -80,6 +97,18 @@ class DashboardIntegrationTest extends OperationsTestBase {
                 .andExpect(jsonPath("$.data.openAlerts").value(1))
                 .andExpect(jsonPath("$.data.recentAlerts[0].alarmName").value("IT Harsh Braking"));
         getAs(s.token(), "/api/v1/devices/999999999/summary").andExpect(status().isNotFound());
+    }
+
+    /** A state the vendor has not refreshed for over 10 minutes is no longer live: counted offline, not driving. */
+    @Test
+    void staleStateCountsOffline() throws Exception {
+        jdbc.update("UPDATE dbo.device_latest_state SET received_at = DATEADD(minute, -30, SYSUTCDATETIME()) WHERE device_id = ?",
+                driving.getId());
+        JsonNode v = data(getAs(s.token(), "/api/v1/dashboard/vehicles").andExpect(status().isOk()));
+        assertThat(v.path("driving").asInt()).isZero();
+        assertThat(v.path("online").asInt()).isEqualTo(1);
+        assertThat(v.path("offline").asInt()).isEqualTo(2);
+        getAs(s.token(), "/api/v1/devices/" + driving.getId() + "/summary").andExpect(jsonPath("$.data.status").value("OFFLINE"));
     }
 
     @Test

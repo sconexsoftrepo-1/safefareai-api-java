@@ -33,12 +33,16 @@ class TenantCrudIntegrationTest extends RbacTestSupport {
                 .andExpect(jsonPath("$.data.users").value(0)));
         long id = created.at("/data/id").asLong();
 
-        // Default role permissions: DRIVER gets the driver-app codes, nothing else is seeded.
+        // Default role permissions: DRIVER gets every driver-app code of the catalog (24 since V22), nothing else.
+        long driverAppCodes = count("""
+                SELECT COUNT(*) FROM dbo.permissions WHERE scope = 'TENANT'
+                  AND (code IN ('driver.app', 'own.data.read') OR code LIKE 'driver.app.%')""");
+        assertThat(driverAppCodes).isGreaterThanOrEqualTo(17);
         assertThat(count("""
                 SELECT COUNT(*) FROM dbo.role_permissions rp JOIN dbo.roles r ON r.role_id = rp.role_id
                 WHERE rp.tenant_id = ? AND r.code = 'DRIVER' AND (rp.permission_code IN ('driver.app', 'own.data.read') OR rp.permission_code LIKE 'driver.app.%')""",
-                id)).isEqualTo(17);
-        assertThat(count("SELECT COUNT(*) FROM dbo.role_permissions WHERE tenant_id = ?", id)).isEqualTo(17);
+                id)).isEqualTo(driverAppCodes);
+        assertThat(count("SELECT COUNT(*) FROM dbo.role_permissions WHERE tenant_id = ?", id)).isEqualTo(driverAppCodes);
         assertThat(count("SELECT COUNT(*) FROM dbo.audit_log WHERE tenant_id = ? AND actor_user_id = ? AND action = 'TENANT_CREATE'",
                 id, p.user().getId())).isEqualTo(1);
 

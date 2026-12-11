@@ -144,6 +144,10 @@ class DriverAppPermissionIntegrationTest extends RbacTestSupport {
                 new Call("POST", "/api/v1/driver/dispatches/1/decline", "driver.app.work.respond"),
                 new Call("POST", "/api/v1/driver/dispatches/1/start", "driver.app.work.execute"),
                 new Call("POST", "/api/v1/driver/dispatches/1/complete", "driver.app.work.execute"),
+                new Call("POST", "/api/v1/driver/dispatches/1/arrival/not-yet", "driver.app.work.execute"),
+                new Call("GET", "/api/v1/driver/dispatches/1/journey", "driver.app.work.read"),
+                new Call("PUT", "/api/v1/driver/dispatches/1/stops/1", "driver.app.work.execute",
+                        Map.of("status", "REJECTED")),
                 new Call("POST", "/api/v1/driver/shifts/start", "driver.app.shift.start"),
                 new Call("GET", "/api/v1/driver/safety-score", "driver.app.safety.read"),
                 new Call("GET", "/api/v1/driver/checklist-template", "driver.app.checklist.read"));

@@ -1,5 +1,6 @@
 package com.safefare.fleet.dispatch;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -15,16 +16,23 @@ import com.safefare.fleet.dispatch.DispatchRepository.Row;
 import com.safefare.fleet.dispatch.DispatchRepository.SwapRow;
 import com.safefare.fleet.dispatch.DispatchRepository.Values;
 import com.safefare.fleet.dispatch.DispatchRepository.VehicleRef;
+import com.safefare.fleet.dispatch.DispatchRepository.Waypoint;
 import com.safefare.fleet.driver.DriverRepository;
 import com.safefare.fleet.driver.DriverService;
+import com.safefare.fleet.journey.JourneyService;
 import com.safefare.fleet.notification.NotificationService;
 import com.safefare.fleet.security.AuthPrincipal;
+import com.safefare.fleet.workforce.WorkforceRepository;
+import com.safefare.fleet.workforce.WorkforceRepository.ShiftRow;
+import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.PositiveOrZero;
 import jakarta.validation.constraints.Size;
 import org.springframework.data.domain.Page;
 import org.springframework.stereotype.Service;
@@ -48,6 +56,10 @@ import java.util.stream.Collectors;
  * Status flow: ASSIGNED -> ACCEPTED -> IN_PROGRESS -> COMPLETED; ASSIGNED/ACCEPTED -> DECLINED (driver);
  * ASSIGNED/ACCEPTED/DECLINED -> CANCELLED (owner). Editing a dispatch or approving a swap sends it back to ASSIGNED.
  * A BLOCKING conflict prevents creating, editing or reassigning; WARNINGs are reported only.
+ * <p>
+ * A dispatch is one From-To journey inside the driver's shift: starting it needs an open shift (one shift holds many
+ * dispatches), completing it never ends the shift, and only the driver starts and completes it. GPS only records
+ * the departure / arrival times and, on arrival, asks the driver to confirm (arrivalStatus DETECTED).
  */
 @Service
 public class DispatchService {
@@ -61,21 +73,38 @@ public class DispatchService {
     private static final Set<Short> ONLINE = Set.of((short) 1, (short) 2, (short) 5);
     private static final Set<String> EDITABLE = Set.of("ASSIGNED", "ACCEPTED", "DECLINED");
 
+    static final int MAX_WAYPOINTS = 25;
+
     /**
-     * originLat / originLon / destinationLat / destinationLon (optional): with both points the trip is started and
-     * completed automatically from GPS. Radius in metres, 20..5000 (default fleet.dispatch-gps.default-radius-m).
+     * Create / update body. origin / destination are the From / To addresses (aliases fromAddress / toAddress), with
+     * their coordinates (aliases pickupLat / pickupLon) and Google Place IDs. With destination coordinates GPS detects
+     * the arrival: inside destinationRadiusM (20..5000 m, default fleet.dispatch-gps.destination-radius-m, 200) for
+     * destinationDwellSeconds (10..3600 s, default fleet.dispatch-gps.arrival-dwell, 120). originRadiusM: departure
+     * zone. waypoints, routePolyline (encoded polyline), estimatedDistanceM and estimatedDurationS describe the
+     * planned route. Every new field is optional, so existing callers are unaffected.
      */
     public record DispatchRequest(@NotNull Long deviceId, @NotNull Long driverId,
                                   @NotBlank @Size(max = 150) String title,
-                                  @Size(max = 300) String origin, @Size(max = 300) String destination,
+                                  @JsonAlias("fromAddress") @Schema(description = "From (pickup) address; alias fromAddress")
+                                  @Size(max = 300) String origin,
+                                  @JsonAlias("toAddress") @Schema(description = "To (destination) address; alias toAddress")
+                                  @Size(max = 300) String destination,
                                   @Size(max = 1000) String routeNotes, @Size(max = 1000) String instructions,
                                   Instant reportingTime, @NotNull Instant scheduledStart, @NotNull Instant scheduledEnd,
-                                  @DecimalMin("-90") @DecimalMax("90") Double originLat,
-                                  @DecimalMin("-180") @DecimalMax("180") Double originLon,
+                                  @JsonAlias("pickupLat") @DecimalMin("-90") @DecimalMax("90") Double originLat,
+                                  @JsonAlias("pickupLon") @DecimalMin("-180") @DecimalMax("180") Double originLon,
                                   @Min(20) @Max(5000) Integer originRadiusM,
                                   @DecimalMin("-90") @DecimalMax("90") Double destinationLat,
                                   @DecimalMin("-180") @DecimalMax("180") Double destinationLon,
-                                  @Min(20) @Max(5000) Integer destinationRadiusM) {
+                                  @Min(20) @Max(5000) Integer destinationRadiusM,
+                                  @JsonAlias("pickupPlaceId") @Schema(description = "Google Place ID of the From address; alias pickupPlaceId")
+                                  @Size(max = 300) String originPlaceId,
+                                  @Schema(description = "Google Place ID of the To address")
+                                  @Size(max = 300) String destinationPlaceId,
+                                  @Size(max = MAX_WAYPOINTS) List<@Valid @NotNull Waypoint> waypoints,
+                                  @Size(max = 100_000) String routePolyline,
+                                  @PositiveOrZero Integer estimatedDistanceM, @PositiveOrZero Integer estimatedDurationS,
+                                  @Min(10) @Max(3600) Integer destinationDwellSeconds) {
     }
 
     public record ReasonRequest(@Size(max = 500) String reason) {
@@ -106,9 +135,13 @@ public class DispatchService {
     private final NotificationService notifications;
     private final AuditService audit;
     private final ObjectMapper mapper;
+    private final WorkforceRepository shifts;
+    private final JourneyService journeys;
 
     public DispatchService(DispatchRepository dispatches, DriverRepository drivers, NotificationService notifications,
-                           AuditService audit, ObjectMapper mapper) {
+                           AuditService audit, ObjectMapper mapper, WorkforceRepository shifts, JourneyService journeys) {
+        this.shifts = shifts;
+        this.journeys = journeys;
         this.dispatches = dispatches;
         this.drivers = drivers;
         this.notifications = notifications;
@@ -122,10 +155,23 @@ public class DispatchService {
     @Transactional(readOnly = true)
     public Page<Row> list(long tenantId, Instant from, Instant to, List<String> statuses, Long driverId, Long deviceId,
                           int pageNumber, int pageSize) {
-        Instant start = from == null ? TimeRanges.startOf(TimeRanges.todayUtc()) : from;
-        Instant end = to == null ? start.plus(Duration.ofDays(7)) : to;
+        return list(tenantId, from, to, statuses, driverId, deviceId, null, pageNumber, pageSize);
+    }
+
+    /**
+     * Dispatches overlapping [from, to) (default today .. +7 days, at most 92 days); with shiftId, the dispatches
+     * started in that shift (the period then defaults to the 92 days before tomorrow).
+     */
+    @Transactional(readOnly = true)
+    public Page<Row> list(long tenantId, Instant from, Instant to, List<String> statuses, Long driverId, Long deviceId,
+                          Long shiftId, int pageNumber, int pageSize) {
+        Instant today = TimeRanges.startOf(TimeRanges.todayUtc());
+        Instant start = from != null ? from : shiftId != null ? today.minus(Duration.ofDays(90)) : today;
+        Instant end = to != null ? to : shiftId != null && from == null ? today.plus(Duration.ofDays(2))
+                : start.plus(Duration.ofDays(7));
         TimeRanges.Range range = TimeRanges.of(start, end, Duration.ofDays(7), Duration.ofDays(92));
-        return dispatches.search(tenantId, range.from(), range.to(), statuses, driverId, deviceId, pageNumber, pageSize);
+        return dispatches.search(tenantId, range.from(), range.to(), statuses, driverId, deviceId, shiftId, pageNumber,
+                pageSize);
     }
 
     @Transactional(readOnly = true)
@@ -319,7 +365,13 @@ public class DispatchService {
     @Transactional(readOnly = true)
     public Page<Row> forDriver(long tenantId, long driverId, Instant from, Instant to, List<String> statuses,
                                int pageNumber, int pageSize) {
-        return list(tenantId, from, to, statuses, driverId, null, pageNumber, pageSize);
+        return list(tenantId, from, to, statuses, driverId, null, null, pageNumber, pageSize);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<Row> forDriver(long tenantId, long driverId, Instant from, Instant to, List<String> statuses,
+                               Long shiftId, int pageNumber, int pageSize) {
+        return list(tenantId, from, to, statuses, driverId, null, shiftId, pageNumber, pageSize);
     }
 
     @Transactional(readOnly = true)
@@ -349,45 +401,85 @@ public class DispatchService {
     }
 
     /**
-     * Driver start: ACCEPTED -> IN_PROGRESS (started_at, driver_started_at, start_method MANUAL). On a dispatch GPS
-     * already started, only driver_started_at is recorded (once); the GPS times are kept.
+     * Driver Start Trip: ACCEPTED -> IN_PROGRESS (started_at, driver_started_at = the start of reporting coverage,
+     * start_method MANUAL), linked to the driver's open shift. Needs an open shift, and no other dispatch of the driver
+     * in progress. A vendor trip already running on the vehicle (the driver started late) is associated at once as a
+     * PARTIAL segment counted from now. On a dispatch an earlier version auto-started from GPS, only
+     * driver_started_at is recorded (once).
      */
     @Transactional
     public Row start(AuthPrincipal actor, long driverId, long id) {
         Row d = own(actor.tenantId(), driverId, id);
         Instant now = Times.now();
+        ShiftRow shift = shifts.openShift(d.tenantId(), driverId).orElseThrow(() -> new ApiException(
+                ErrorCode.OPERATION_NOT_ALLOWED, "Start your shift before starting a trip"));
         if (gpsStarted(d)) {
-            if (dispatches.recordDriverStart(actor.tenantId(), id, now)) {
-                audit.record(actor.tenantId(), actor.userId(), "DISPATCH_DRIVER_START", "DISPATCH", id, null,
+            dispatches.attachShift(d.tenantId(), id, shift.id());
+            if (dispatches.recordDriverStart(d.tenantId(), id, now)) {
+                audit.record(d.tenantId(), actor.userId(), "DISPATCH_DRIVER_START", "DISPATCH", id, null,
                         Map.of("driverStartedAt", now.toString(), "startMethod", "GPS_AUTO"));
             }
-            return load(actor.tenantId(), id);
+            return load(d.tenantId(), id);
+        }
+        List<Row> running = dispatches.inProgressOfDriver(d.tenantId(), driverId).stream()
+                .filter(x -> x.id() != id).toList();
+        if (!running.isEmpty()) {
+            throw new ApiException(ErrorCode.OPERATION_NOT_ALLOWED, "Complete trip #" + running.get(0).id() + " "
+                    + running.get(0).title() + " before starting another one");
         }
         move(d, Set.of("ACCEPTED"), "IN_PROGRESS", "started_at", null, null);
-        dispatches.recordDriverStart(actor.tenantId(), id, now);
+        dispatches.recordDriverStart(d.tenantId(), id, now);
+        dispatches.attachShift(d.tenantId(), id, shift.id());
+        Row started = load(d.tenantId(), id);
+        JourneyService.Association a = journeys.associate(started, now);
+        audit.record(d.tenantId(), actor.userId(), "DISPATCH_DRIVER_START", "DISPATCH", id, Map.of("status", d.status()),
+                Map.of("status", "IN_PROGRESS", "shiftId", shift.id(), "tripSegments", a.segments()));
         notifyCreator(d, "Trip started: " + d.title(), d.driverName() + " started the trip");
-        return load(actor.tenantId(), id);
+        return load(d.tenantId(), id);
     }
 
     /**
-     * Driver completion: IN_PROGRESS -> COMPLETED (completed_at, driver_completed_at, completion_method MANUAL). On a
-     * dispatch GPS already completed, only driver_completed_at is recorded (once); the GPS times are kept.
+     * Driver Complete Trip: IN_PROGRESS -> COMPLETED (completed_at, driver_completed_at, completion_method MANUAL). The
+     * only way a dispatch is completed: with or without a GPS-detected arrival (GPS may be unavailable), and it never
+     * ends the shift. After a detected arrival, arrivalStatus becomes CONFIRMED. On a dispatch an earlier version
+     * auto-completed from GPS, only driver_completed_at is recorded (once).
      */
     @Transactional
     public Row complete(AuthPrincipal actor, long driverId, long id) {
         Row d = own(actor.tenantId(), driverId, id);
         Instant now = Times.now();
         if ("COMPLETED".equals(d.status()) && "GPS_AUTO".equals(d.completionMethod())) {
-            if (dispatches.recordDriverCompletion(actor.tenantId(), id, now)) {
-                audit.record(actor.tenantId(), actor.userId(), "DISPATCH_DRIVER_COMPLETE", "DISPATCH", id, null,
+            if (dispatches.recordDriverCompletion(d.tenantId(), id, now)) {
+                audit.record(d.tenantId(), actor.userId(), "DISPATCH_DRIVER_COMPLETE", "DISPATCH", id, null,
                         Map.of("driverCompletedAt", now.toString(), "completionMethod", "GPS_AUTO"));
             }
-            return load(actor.tenantId(), id);
+            return load(d.tenantId(), id);
         }
         move(d, Set.of("IN_PROGRESS"), "COMPLETED", "completed_at", null, null);
-        dispatches.recordDriverCompletion(actor.tenantId(), id, now);
+        dispatches.recordDriverCompletion(d.tenantId(), id, now);
+        boolean confirmed = dispatches.confirmArrival(d.tenantId(), id);
+        journeys.associate(load(d.tenantId(), id), now);
+        audit.record(d.tenantId(), actor.userId(), "DISPATCH_DRIVER_COMPLETE", "DISPATCH", id,
+                Map.of("status", d.status(), "arrivalStatus", String.valueOf(d.arrivalStatus())),
+                Map.of("status", "COMPLETED", "arrivalConfirmed", confirmed));
         notifyCreator(d, "Trip completed: " + d.title(), d.driverName() + " completed the trip");
-        return load(actor.tenantId(), id);
+        return load(d.tenantId(), id);
+    }
+
+    /**
+     * The driver answers Not yet to a detected arrival: the dispatch stays IN_PROGRESS, arrivalStatus NOT_YET, and
+     * the driver is asked again only after the vehicle leaves the destination and arrives again.
+     */
+    @Transactional
+    public Row arrivalNotYet(AuthPrincipal actor, long driverId, long id) {
+        Row d = own(actor.tenantId(), driverId, id);
+        if (!dispatches.arrivalNotYet(d.tenantId(), id)) {
+            throw new ApiException(ErrorCode.OPERATION_NOT_ALLOWED, "No detected arrival is waiting for an answer"
+                    + " (status " + d.status() + ", arrivalStatus " + d.arrivalStatus() + ")");
+        }
+        audit.record(d.tenantId(), actor.userId(), "DISPATCH_ARRIVAL_NOT_YET", "DISPATCH", id,
+                Map.of("arrivalStatus", "DETECTED"), Map.of("arrivalStatus", "NOT_YET"));
+        return load(d.tenantId(), id);
     }
 
     /** Started by GPS and not finished or cancelled since. */
@@ -511,6 +603,9 @@ public class DispatchService {
         if ((req.destinationLat() == null) != (req.destinationLon() == null)) {
             throw new ApiException(ErrorCode.INVALID_VALUE, "destinationLat and destinationLon must be given together");
         }
+        if (req.waypoints() != null && req.waypoints().size() > MAX_WAYPOINTS) {
+            throw new ApiException(ErrorCode.INVALID_VALUE, "At most " + MAX_WAYPOINTS + " waypoints");
+        }
     }
 
     private void move(Row d, Set<String> from, String to, String column, String reasonColumn, String reason) {
@@ -555,6 +650,8 @@ public class DispatchService {
                 Rows.trimToNull(r.destination()), Rows.trimToNull(r.routeNotes()), Rows.trimToNull(r.instructions()),
                 Times.millis(r.reportingTime()), Times.millis(r.scheduledStart()), Times.millis(r.scheduledEnd()),
                 r.originLat(), r.originLon(), r.originRadiusM(), r.destinationLat(), r.destinationLon(),
-                r.destinationRadiusM());
+                r.destinationRadiusM(), Rows.trimToNull(r.originPlaceId()), Rows.trimToNull(r.destinationPlaceId()),
+                DispatchRepository.waypointsJson(r.waypoints()), Rows.trimToNull(r.routePolyline()),
+                r.estimatedDistanceM(), r.estimatedDurationS(), r.destinationDwellSeconds());
     }
 }

@@ -133,8 +133,11 @@ class DriverDispatchIntegrationTest extends OperationsTestBase {
         assertThat(check(verification.path("checks"), "READINESS_CHECKLIST").path("passed").asBoolean()).isFalse();
         assertThat(check(verification.path("checks"), "VEHICLE_ONLINE").path("severity").asText()).isEqualTo("WARNING");
 
+        postAs(driverLogin.token(), "/api/v1/driver/dispatches/" + id + "/start", null).andExpect(status().isConflict());
+        postAs(driverLogin.token(), "/api/v1/driver/shifts/start", null).andExpect(status().isCreated());
         postAs(driverLogin.token(), "/api/v1/driver/dispatches/" + id + "/start", null)
-                .andExpect(jsonPath("$.data.status").value("IN_PROGRESS")).andExpect(jsonPath("$.data.startedAt").isNotEmpty());
+                .andExpect(jsonPath("$.data.status").value("IN_PROGRESS")).andExpect(jsonPath("$.data.startedAt").isNotEmpty())
+                .andExpect(jsonPath("$.data.shiftId").isNumber());
         postAs(driverLogin.token(), "/api/v1/driver/dispatches/" + id + "/complete", null)
                 .andExpect(jsonPath("$.data.status").value("COMPLETED"));
         assertThat(count("SELECT COUNT(*) FROM dbo.notifications WHERE user_id = ? AND type = 'DISPATCH'",

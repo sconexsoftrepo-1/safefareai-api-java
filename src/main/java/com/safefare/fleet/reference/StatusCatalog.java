@@ -44,13 +44,55 @@ public final class StatusCatalog {
                             new Transition(List.of("ASSIGNED", "ACCEPTED"), "DECLINED", "POST /api/v1/driver/dispatches/{id}/decline",
                                     "Sets respondedAt and declineReason."),
                             new Transition(List.of("ACCEPTED"), "IN_PROGRESS", "POST /api/v1/driver/dispatches/{id}/start",
-                                    "Sets startedAt."),
+                                    "Needs an open shift (409 otherwise) and no other dispatch of the driver IN_PROGRESS."
+                                            + " Sets startedAt / driverStartedAt (start of reporting coverage) and shiftId."),
                             new Transition(List.of("IN_PROGRESS"), "COMPLETED", "POST /api/v1/driver/dispatches/{id}/complete",
-                                    "Sets completedAt."),
+                                    "Only the driver completes a dispatch, with or without a GPS-detected arrival. Sets"
+                                            + " completedAt / driverCompletedAt. The shift stays open."),
                             new Transition(List.of("ASSIGNED", "ACCEPTED", "DECLINED"), "CANCELLED",
                                     "POST /api/v1/dispatches/{id}/cancel",
                                     "Cancels the dispatch's PENDING swap requests and notifies the driver. Irreversible.")),
-                    "Open (counts as busy for conflict checks): ASSIGNED, ACCEPTED, IN_PROGRESS."),
+                    "Open (counts as busy for conflict checks): ASSIGNED, ACCEPTED, IN_PROGRESS. GPS never changes the"
+                            + " status: it records systemStartedAt / systemCompletedAt and sets arrivalStatus."),
+            new StatusSet("ARRIVAL_STATUS", "arrivalStatus in /api/v1/dispatches and driver dispatch responses (null = not detected)",
+                    List.of("DETECTED", "NOT_YET", "CONFIRMED"), List.of("CONFIRMED"),
+                    List.of(
+                            new Transition(List.of(), "DETECTED", "(automatic: dispatch GPS job)",
+                                    "The vehicle stayed inside the destination radius for the dwell time (defaults 200 m"
+                                            + " / 120 s). The dispatch stays IN_PROGRESS; the driver is notified once."),
+                            new Transition(List.of("DETECTED"), "NOT_YET", "POST /api/v1/driver/dispatches/{id}/arrival/not-yet",
+                                    "Asked again only after the vehicle leaves the destination and arrives again."),
+                            new Transition(List.of("NOT_YET"), "DETECTED", "(automatic: dispatch GPS job)", "A new arrival."),
+                            new Transition(List.of("DETECTED", "NOT_YET"), "CONFIRMED",
+                                    "POST /api/v1/driver/dispatches/{id}/complete", "The dispatch becomes COMPLETED.")),
+                    null),
+            new StatusSet("TRIP_SEGMENT_STATUS", "tripSegments[].status in the journey detail",
+                    List.of("LINKED", "PARTIAL", "REVIEW", "REJECTED"), List.of("REJECTED"),
+                    List.of(
+                            new Transition(List.of(), "LINKED", "(automatic)", "The vendor trip lies inside the dispatch coverage."),
+                            new Transition(List.of(), "PARTIAL", "(automatic)",
+                                    "The trip began before Start Trip or ran past completion: only the part inside is counted."),
+                            new Transition(List.of(), "REVIEW", "(automatic)",
+                                    "The trip also lies inside another dispatch of the vehicle; not counted until decided."),
+                            new Transition(List.of("REVIEW", "LINKED", "PARTIAL"), "LINKED or PARTIAL",
+                                    "POST /api/v1/dispatches/{id}/trip-segments/{segmentId}/resolve (ACCEPT)", null),
+                            new Transition(List.of("REVIEW", "LINKED", "PARTIAL"), "REJECTED",
+                                    "POST /api/v1/dispatches/{id}/trip-segments/{segmentId}/resolve (REJECT)", "Kept by later runs.")),
+                    "Review queue: GET /api/v1/dispatches/trip-segments/review."),
+            new StatusSet("DISPATCH_STOP_STATUS", "stops[].status in the journey detail (kind STOP or TRACKING_GAP)",
+                    List.of("DETECTED", "CONFIRMED", "REJECTED", "OBSOLETE"), List.of("OBSOLETE"),
+                    List.of(
+                            new Transition(List.of(), "DETECTED", "(automatic)",
+                                    "An interval between two vendor trips; never confirmed automatically."),
+                            new Transition(List.of("DETECTED", "CONFIRMED", "REJECTED"), "CONFIRMED",
+                                    "PUT /api/v1/dispatches/{id}/stops/{stopId} or PUT /api/v1/driver/dispatches/{id}/stops/{stopId}",
+                                    "category FOOD, FUEL, REST or OTHER is required."),
+                            new Transition(List.of("DETECTED", "CONFIRMED", "REJECTED"), "REJECTED",
+                                    "PUT /api/v1/dispatches/{id}/stops/{stopId} or PUT /api/v1/driver/dispatches/{id}/stops/{stopId}",
+                                    "Not a real stop."),
+                            new Transition(List.of("CONFIRMED", "REJECTED"), "OBSOLETE", "(automatic)",
+                                    "Late trip data removed the interval; the answer is kept for the record.")),
+                    "kind TRACKING_GAP: no GPS evidence, or the vehicle moved without a recorded trip."),
             new StatusSet("SWAP_STATUS", "status in /api/v1/swap-requests responses", List.of("PENDING", "APPROVED", "REJECTED", "CANCELLED"),
                     List.of("APPROVED", "REJECTED", "CANCELLED"),
                     List.of(
@@ -110,7 +152,8 @@ public final class StatusCatalog {
             new StatusSet("NOTIFICATION_TYPE", "NotificationDto.type",
                     List.of("ALARM", "AI_EVENT", "GEOFENCE", "DISPATCH", "LEAVE", "SWAP", "SHIFT", "EXPIRY", "MAINTENANCE", "COMMAND", "SENSOR", "SYSTEM"),
                     List.of(), List.of(),
-                    "Currently produced: ALARM, AI_EVENT, SENSOR, GEOFENCE, DISPATCH, LEAVE, SWAP, SHIFT. Treat unknown values as SYSTEM. severity 1 (severe), 2 (moderate), 3 (general), 4 (notice)."),
+                    "Currently produced: ALARM, AI_EVENT, SENSOR, GEOFENCE, DISPATCH, LEAVE, SWAP, SHIFT. Treat unknown values as SYSTEM. severity 1 (severe), 2 (moderate), 3 (general), 4 (notice);"
+                            + " severityName gives the name: CRITICAL, MODERATE, GENERAL, NOTICE (also on alarms and alerts)."),
             new StatusSet("COMMAND_STATUS", "CommandDto.status", List.of("PENDING", "SENT", "PARTIAL", "SUCCESS", "FAILED"),
                     List.of("SUCCESS", "FAILED"), List.of(),
                     "Target status (CommandDto.targets[].status): QUEUED, SENT, SUCCESS, FAILED, TIMEOUT (no result after 30 min). "
@@ -144,8 +187,9 @@ public final class StatusCatalog {
                     "report types: PARKING, DRIVING, MILEAGE, MEDIA, ALARMS, TRIPS, IDLE; formats: CSV, XLSX, PDF."));
 
     private static final Conventions CONVENTIONS = new Conventions(
-            "All instants are ISO-8601 UTC (e.g. 2026-10-29T08:00:00Z); send them with Z or an offset. "
-                    + "Plain dates (leave, licence) and per-day buckets are UTC dates.",
+            "Response instants are ISO-8601 with the fleet zone's offset (default Asia/Kolkata), e.g."
+                    + " 2026-10-29T13:30:00+05:30, the same instant as 2026-10-29T08:00:00Z; send them with Z or an"
+                    + " offset. Plain dates (leave, licence) and per-day buckets are UTC dates.",
             "from is inclusive, to is exclusive: [from, to). A missing to means now; a missing from uses the endpoint's "
                     + "default span. Each endpoint documents its maximum span (400 INVALID_VALUE when exceeded or when from >= to).",
             "pageNumber starts at 1, pageSize 1-100 (default 20). total is the number of matching records across all pages; "

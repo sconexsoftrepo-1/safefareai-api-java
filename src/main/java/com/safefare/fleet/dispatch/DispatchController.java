@@ -47,7 +47,10 @@ public class DispatchController {
         this.dispatches = dispatches;
     }
 
-    /** Dispatches overlapping [from, to) (default: today 00:00 UTC + 7 days). status: ASSIGNED, ACCEPTED, ... */
+    /**
+     * Dispatches overlapping [from, to) (default: today 00:00 UTC + 7 days). status: ASSIGNED, ACCEPTED, ...
+     * shiftId: only the dispatches started in that driver shift (period default: the last 92 days).
+     */
     @GetMapping("/dispatches")
     @PreAuthorize(READ)
     public ApiResponse<List<Row>> list(
@@ -56,9 +59,11 @@ public class DispatchController {
             @RequestParam(required = false) List<String> status,
             @RequestParam(required = false) Long driverId,
             @RequestParam(required = false) Long deviceId,
+            @RequestParam(required = false) Long shiftId,
             @RequestParam(defaultValue = PageRequests.DEFAULT_PAGE_NUMBER) @Min(1) int pageNumber,
             @RequestParam(defaultValue = PageRequests.DEFAULT_PAGE_SIZE) @Min(1) @Max(PageRequests.MAX_PAGE_SIZE) int pageSize) {
-        return ApiResponse.page(dispatches.list(CurrentUser.tenantId(), from, to, status, driverId, deviceId, pageNumber, pageSize));
+        return ApiResponse.page(dispatches.list(CurrentUser.tenantId(), from, to, status, driverId, deviceId, shiftId,
+                pageNumber, pageSize));
     }
 
     /** Driver Conflict Detection: open dispatches that fail at least one rule. */

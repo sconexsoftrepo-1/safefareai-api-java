@@ -53,6 +53,39 @@ class ReferenceIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    void alarmTypesFilterBySeverityAndCarryTheSeverityName() throws Exception {
+        PlatformSession admin = platform();
+        long tenantId = tenant().getId();
+        doReturn(VendorResult.success(List.of(new VendorDtos.AlarmType("IT SOS", 990025, 3, "IT_SOS")), null))
+                .when(vendor).get(eq(tenantId), eq("/alarm/getAlarmType"), anyMap(), any());
+        mvc.perform(get("/api/v1/reference/alarm-types").header("Authorization", admin.bearer()).header(TENANT_HEADER, tenantId))
+                .andExpect(status().isOk());
+        mvc.perform(patch("/api/v1/reference/alarm-types/990025").header("Authorization", admin.bearer())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"defaultSeverity\":1}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.severityName").value("CRITICAL"));
+
+        String critical = mvc.perform(get("/api/v1/reference/alarm-types").param("severity", "1")
+                        .header("Authorization", admin.bearer()).header(TENANT_HEADER, tenantId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.id == 990025)].severityName").value("CRITICAL"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(critical).at("/data")).allSatisfy(t -> {
+            assertThat(t.at("/defaultSeverity").asInt()).isEqualTo(1);
+            assertThat(t.at("/severityName").asText()).isEqualTo("CRITICAL");
+        });
+
+        String others = mvc.perform(get("/api/v1/reference/alarm-types").param("severity", "3,4")
+                        .header("Authorization", admin.bearer()).header(TENANT_HEADER, tenantId))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(others).at("/data")).noneMatch(t -> t.at("/id").asInt() == 990025)
+                .allMatch(t -> t.at("/defaultSeverity").asInt() >= 3);
+
+        mvc.perform(get("/api/v1/reference/alarm-types").param("severity", "5")
+                        .header("Authorization", admin.bearer()).header(TENANT_HEADER, tenantId))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     void referenceDataFallsBackAndOperatorsCannotEditSharedData() throws Exception {
         Session operator = session("OPERATOR");
         doReturn(VendorResult.success(List.of(new VendorDtos.TerminalType("IT-ED02R",

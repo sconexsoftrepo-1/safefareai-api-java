@@ -12,6 +12,7 @@ import com.safefare.fleet.common.persistence.Rows;
 import com.safefare.fleet.common.persistence.Times;
 import com.safefare.fleet.dispatch.DispatchRepository;
 import com.safefare.fleet.driver.DriverRepository;
+import com.safefare.fleet.journey.JourneyRepository;
 import com.safefare.fleet.notification.NotificationService;
 import com.safefare.fleet.security.AuthPrincipal;
 import com.safefare.fleet.workforce.WorkforceRepository.ChecklistRow;
@@ -85,10 +86,29 @@ public class WorkforceService {
     public record DecisionRequest(@Size(max = 500) String note) {
     }
 
+    /**
+     * A driver shift (working period); it holds the dispatches started in it. dispatches, activeDispatchId and
+     * activeVendorTrip are filled for the current shift, the shift start response and the journey detail.
+     */
     public record ShiftDto(long id, long driverId, String driverName, Long deviceId, String deviceName, Instant startedAt,
                            Instant endedAt, boolean open, long durationSeconds, Double startLat, Double startLon,
                            Double endLat, Double endLon, BigDecimal startOdometerKm, BigDecimal endOdometerKm,
-                           BigDecimal distanceKm, String note) {
+                           BigDecimal distanceKm, String note, List<ShiftDispatchDto> dispatches, Long activeDispatchId,
+                           ActiveVendorTripDto activeVendorTrip) {
+    }
+
+    /** A dispatch started in the shift. */
+    public record ShiftDispatchDto(long id, String title, String origin, String destination,
+                                   @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"IN_PROGRESS", "COMPLETED"}) String status,
+                                   Instant startedAt, Instant completedAt, String arrivalStatus) {
+    }
+
+    /**
+     * The shift vehicle's vendor trip that is still running: the vehicle was already moving (the driver started the
+     * shift late). The trip keeps its own start time; when the driver starts a dispatch it is associated as a
+     * partial segment counted only from that moment. startedBeforeShift: it began before the shift started.
+     */
+    public record ActiveVendorTripDto(long tripId, Instant startTime, boolean startedBeforeShift) {
     }
 
     public record ShiftStartRequest(Long deviceId,
@@ -141,10 +161,12 @@ public class WorkforceService {
     private final NotificationService notifications;
     private final AuditService audit;
     private final ObjectMapper mapper;
+    private final JourneyRepository journeys;
 
     public WorkforceService(WorkforceRepository repo, DriverRepository drivers, DispatchRepository dispatches,
                             DeviceRepository devices, NotificationService notifications, AuditService audit,
-                            ObjectMapper mapper) {
+                            ObjectMapper mapper, JourneyRepository journeys) {
+        this.journeys = journeys;
         this.repo = repo;
         this.drivers = drivers;
         this.dispatches = dispatches;
@@ -280,7 +302,10 @@ public class WorkforceService {
 
     // ---- shifts -------------------------------------------------------------------------------------
 
-    /** Starts a shift; the vehicle defaults to the driver's current assignment. */
+    /**
+     * Starts a shift; the vehicle defaults to the driver's current assignment. Never refused because the vehicle is
+     * already on a vendor trip (the driver may start the shift late): the response reports that trip.
+     */
     @Transactional
     public ShiftDto startShift(AuthPrincipal actor, long driverId, ShiftStartRequest req) {
         long tenantId = actor.tenantId();
@@ -297,7 +322,7 @@ public class WorkforceService {
         long id = repo.startShift(tenantId, driverId, deviceId, now, req.lat(), req.lon(), req.odometerKm(),
                 Rows.trimToNull(req.note()));
         audit.record(tenantId, actor.userId(), "SHIFT_START", "DRIVER", driverId, null, Map.of("shiftId", id));
-        return shiftDto(repo.findShift(tenantId, id).orElseThrow());
+        return detailed(tenantId, repo.findShift(tenantId, id).orElseThrow());
     }
 
     @Transactional
@@ -305,6 +330,11 @@ public class WorkforceService {
         long tenantId = actor.tenantId();
         ShiftRow open = repo.openShift(tenantId, driverId)
                 .orElseThrow(() -> new ApiException(ErrorCode.OPERATION_NOT_ALLOWED, "No shift in progress"));
+        List<DispatchRepository.Row> running = dispatches.inProgressOfDriver(tenantId, driverId);
+        if (!running.isEmpty()) {
+            throw new ApiException(ErrorCode.OPERATION_NOT_ALLOWED, "Complete the trip in progress before ending the shift: "
+                    + running.stream().map(d -> "#" + d.id() + " " + d.title()).collect(Collectors.joining(", ")));
+        }
         if (req.odometerKm() != null && open.startOdometerKm() != null && req.odometerKm().compareTo(open.startOdometerKm()) < 0) {
             throw new ApiException(ErrorCode.INVALID_VALUE, "odometerKm must not be below the shift start reading");
         }
@@ -312,12 +342,30 @@ public class WorkforceService {
             throw new ApiException(ErrorCode.OPERATION_NOT_ALLOWED, "The shift has already ended");
         }
         audit.record(tenantId, actor.userId(), "SHIFT_END", "DRIVER", driverId, null, Map.of("shiftId", open.id()));
-        return shiftDto(repo.findShift(tenantId, open.id()).orElseThrow());
+        return detailed(tenantId, repo.findShift(tenantId, open.id()).orElseThrow());
     }
 
+    /** The open shift with its dispatches and the vehicle's running vendor trip; null when none is open. */
     @Transactional(readOnly = true)
     public ShiftDto currentShift(long tenantId, long driverId) {
-        return repo.openShift(tenantId, driverId).map(WorkforceService::shiftDto).orElse(null);
+        return repo.openShift(tenantId, driverId).map(s -> detailed(tenantId, s)).orElse(null);
+    }
+
+    /** One shift with its dispatches (and, while open, the running vendor trip of its vehicle). */
+    public ShiftDto detailed(long tenantId, ShiftRow s) {
+        ShiftDto base = shiftDto(s);
+        List<ShiftDispatchDto> started = dispatches.ofShift(tenantId, s.id()).stream()
+                .map(d -> new ShiftDispatchDto(d.id(), d.title(), d.origin(), d.destination(), d.status(),
+                        d.coverageStart(), d.coverageEnd(), d.arrivalStatus())).toList();
+        Long active = started.stream().filter(d -> "IN_PROGRESS".equals(d.status())).map(ShiftDispatchDto::id)
+                .findFirst().orElse(null);
+        ActiveVendorTripDto trip = s.endedAt() != null || s.deviceId() == null ? null
+                : journeys.activeTrip(tenantId, s.deviceId()).map(t -> new ActiveVendorTripDto(t.id(), t.start(),
+                        t.start().isBefore(s.startedAt()))).orElse(null);
+        return new ShiftDto(base.id(), base.driverId(), base.driverName(), base.deviceId(), base.deviceName(),
+                base.startedAt(), base.endedAt(), base.open(), base.durationSeconds(), base.startLat(), base.startLon(),
+                base.endLat(), base.endLon(), base.startOdometerKm(), base.endOdometerKm(), base.distanceKm(),
+                base.note(), started, active, trip);
     }
 
     @Transactional(readOnly = true)
@@ -339,13 +387,13 @@ public class WorkforceService {
         return new ShiftHistoryDto(summary, currentShift(tenantId, driverId), shifts);
     }
 
-    static ShiftDto shiftDto(ShiftRow s) {
+    public static ShiftDto shiftDto(ShiftRow s) {
         Instant end = s.endedAt() == null ? Times.now() : s.endedAt();
         BigDecimal distance = s.startOdometerKm() != null && s.endOdometerKm() != null
                 ? s.endOdometerKm().subtract(s.startOdometerKm()) : null;
         return new ShiftDto(s.id(), s.driverId(), s.driverName(), s.deviceId(), s.deviceName(), s.startedAt(), s.endedAt(),
                 s.endedAt() == null, Duration.between(s.startedAt(), end).getSeconds(), s.startLat(), s.startLon(),
-                s.endLat(), s.endLon(), s.startOdometerKm(), s.endOdometerKm(), distance, s.note());
+                s.endLat(), s.endLon(), s.startOdometerKm(), s.endOdometerKm(), distance, s.note(), List.of(), null, null);
     }
 
     // ---- readiness checklist ------------------------------------------------------------------------

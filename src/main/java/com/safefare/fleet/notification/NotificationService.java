@@ -7,6 +7,7 @@ import com.safefare.fleet.common.api.PageRequests;
 import com.safefare.fleet.common.error.ApiException;
 import com.safefare.fleet.common.persistence.Rows;
 import com.safefare.fleet.common.persistence.Times;
+import com.safefare.fleet.reference.Severity;
 import com.safefare.fleet.security.AuthPrincipal;
 import org.springframework.data.domain.Page;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -17,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.sql.Types;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -37,17 +39,38 @@ public class NotificationService {
     public static final String TYPE_SHIFT = "SHIFT";
     public static final String TYPE_SENSOR = "SENSOR";
 
-    public record NotificationDto(long id, @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"ALARM", "AI_EVENT", "GEOFENCE", "DISPATCH", "LEAVE", "SWAP", "SHIFT", "EXPIRY", "MAINTENANCE", "COMMAND", "SENSOR", "SYSTEM"}) String type, short severity, String title, String body, String refType,
+    public record NotificationDto(long id, @io.swagger.v3.oas.annotations.media.Schema(allowableValues = {"ALARM", "AI_EVENT", "GEOFENCE", "DISPATCH", "LEAVE", "SWAP", "SHIFT", "EXPIRY", "MAINTENANCE", "COMMAND", "SENSOR", "SYSTEM"}) String type, short severity,
+                                  @io.swagger.v3.oas.annotations.media.Schema(description = "Name of severity: 1 CRITICAL, 2 MODERATE, 3 GENERAL, 4 NOTICE",
+                                          allowableValues = {"CRITICAL", "MODERATE", "GENERAL", "NOTICE"}) String severityName,
+                                  String title, String body, String refType,
                                   String refId, Instant createdAt, Instant readAt, boolean read,
                                   @io.swagger.v3.oas.annotations.media.Schema(description = "Structured details (JSON object), e.g. previous and new sensor values; null when the notification has none") JsonNode details) {
+
+        /** severityName is derived from severity. */
+        public NotificationDto(long id, String type, short severity, String title, String body, String refType,
+                               String refId, Instant createdAt, Instant readAt, boolean read, JsonNode details) {
+            this(id, type, severity, Severity.name(severity), title, body, refType, refId, createdAt, readAt, read, details);
+        }
     }
 
-    /** One tab of the notification panel: its unread count and newest unread notifications. */
-    public record NotificationTab(String type, long unread, List<NotificationDto> items) {
+    /**
+     * One tab of the notification panel: its unread count and newest unread notifications. {@code unreadBySeverity}
+     * splits {@code unread} by severity name (CRITICAL, MODERATE, GENERAL, NOTICE; always all four keys).
+     */
+    public record NotificationTab(String type, long unread,
+                                  @io.swagger.v3.oas.annotations.media.Schema(description = "Unread count per severity name: CRITICAL, MODERATE, GENERAL, NOTICE")
+                                  Map<String, Long> unreadBySeverity,
+                                  List<NotificationDto> items) {
     }
 
-    /** What the notification panel shows. {@code unreadTotal} counts every type, also those without a tab. */
-    public record NotificationPoll(long unreadTotal, NotificationTab aiEvents, NotificationTab alarm) {
+    /**
+     * What the notification panel shows. {@code unreadTotal} counts every type, also those without a tab;
+     * {@code unreadBySeverity} splits it by severity name (always all four keys).
+     */
+    public record NotificationPoll(long unreadTotal,
+                                   @io.swagger.v3.oas.annotations.media.Schema(description = "Unread count of every type per severity name: CRITICAL, MODERATE, GENERAL, NOTICE")
+                                   Map<String, Long> unreadBySeverity,
+                                   NotificationTab aiEvents, NotificationTab alarm) {
     }
 
     private final NamedParameterJdbcTemplate jdbc;
@@ -112,19 +135,43 @@ public class NotificationService {
     @Transactional(readOnly = true)
     public NotificationPoll poll(AuthPrincipal me, int limit) {
         Map<String, Long> unread = new HashMap<>();
+        Map<String, Map<String, Long>> unreadBySeverity = new HashMap<>();
+        Map<String, Long> allBySeverity = emptySeverityCounts();
         jdbc.queryForList("""
-                SELECT type, COUNT(*) AS unread FROM dbo.notifications
+                SELECT type, severity, COUNT(*) AS unread FROM dbo.notifications
                 WHERE (:tenantId = 0 OR tenant_id = :tenantId) AND user_id = :userId AND read_at IS NULL
-                GROUP BY type
+                GROUP BY type, severity
                 """, Map.of("tenantId", me.tenantId(), "userId", me.userId()))
-                .forEach(r -> unread.put(Rows.str(r, "type"), ((Number) r.get("unread")).longValue()));
+                .forEach(r -> {
+                    String type = Rows.str(r, "type");
+                    long n = ((Number) r.get("unread")).longValue();
+                    unread.merge(type, n, Long::sum);
+                    String name = Severity.name((Number) r.get("severity"));
+                    if (name != null) {
+                        unreadBySeverity.computeIfAbsent(type, t -> emptySeverityCounts()).merge(name, n, Long::sum);
+                        allBySeverity.merge(name, n, Long::sum);
+                    }
+                });
         long total = unread.values().stream().mapToLong(Long::longValue).sum();
-        return new NotificationPoll(total, tab(me, TYPE_AI_EVENT, unread, limit), tab(me, TYPE_ALARM, unread, limit));
+        return new NotificationPoll(total, allBySeverity, tab(me, TYPE_AI_EVENT, unread, unreadBySeverity, limit),
+                tab(me, TYPE_ALARM, unread, unreadBySeverity, limit));
     }
 
-    private NotificationTab tab(AuthPrincipal me, String type, Map<String, Long> unread, int limit) {
+    private NotificationTab tab(AuthPrincipal me, String type, Map<String, Long> unread,
+                                Map<String, Map<String, Long>> unreadBySeverity, int limit) {
         long count = unread.getOrDefault(type, 0L);
-        return new NotificationTab(type, count, count == 0 ? List.of() : list(me, true, type, 1, limit).getContent());
+        return new NotificationTab(type, count, unreadBySeverity.getOrDefault(type, emptySeverityCounts()),
+                count == 0 ? List.of() : list(me, true, type, 1, limit).getContent());
+    }
+
+    /** CRITICAL, MODERATE, GENERAL, NOTICE (in that order) with count 0. */
+    private static Map<String, Long> emptySeverityCounts() {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        counts.put(Severity.CRITICAL, 0L);
+        counts.put(Severity.MODERATE, 0L);
+        counts.put(Severity.GENERAL, 0L);
+        counts.put(Severity.NOTICE, 0L);
+        return counts;
     }
 
     @Transactional(readOnly = true)

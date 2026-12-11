@@ -17,6 +17,10 @@ import com.safefare.fleet.driver.DriverRepository;
 import com.safefare.fleet.driver.DriverService;
 import com.safefare.fleet.driver.DriverService.AssignmentDto;
 import com.safefare.fleet.driver.DriverService.DriverDto;
+import com.safefare.fleet.journey.JourneyRepository.StopRow;
+import com.safefare.fleet.journey.JourneyService;
+import com.safefare.fleet.journey.JourneyService.JourneyDto;
+import com.safefare.fleet.journey.JourneyService.StopDecisionRequest;
 import com.safefare.fleet.safety.SafetyService;
 import com.safefare.fleet.safety.SafetyService.DriverScoreDto;
 import com.safefare.fleet.security.AuthPrincipal;
@@ -44,6 +48,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -83,9 +88,12 @@ public class DriverAppController {
     private final SafetyService safety;
     private final AuditService audit;
     private final DriverAlertPollService alertPoll;
+    private final JourneyService journeys;
 
     public DriverAppController(DriverRepository drivers, DispatchService dispatches, WorkforceService workforce,
-                               SafetyService safety, AuditService audit, DriverAlertPollService alertPoll) {
+                               SafetyService safety, AuditService audit, DriverAlertPollService alertPoll,
+                               JourneyService journeys) {
+        this.journeys = journeys;
         this.drivers = drivers;
         this.dispatches = dispatches;
         this.workforce = workforce;
@@ -143,17 +151,22 @@ public class DriverAppController {
 
     // ---- trips --------------------------------------------------------------------------------------
 
-    /** Driver Trip Worksheet: own dispatches overlapping [from, to) (default today + 7 days). */
+    /**
+     * Driver Trip Worksheet: own dispatches overlapping [from, to) (default today + 7 days). shiftId: only the
+     * dispatches started in that shift (period default: the last 92 days).
+     */
     @GetMapping("/dispatches")
     @PreAuthorize(APP + "hasAuthority('driver.app.work.read')")
     public ApiResponse<List<DispatchRepository.Row>> dispatches(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant to,
             @RequestParam(required = false) List<String> status,
+            @RequestParam(required = false) Long shiftId,
             @RequestParam(defaultValue = PageRequests.DEFAULT_PAGE_NUMBER) @Min(1) int pageNumber,
             @RequestParam(defaultValue = PageRequests.DEFAULT_PAGE_SIZE) @Min(1) @Max(PageRequests.MAX_PAGE_SIZE) int pageSize) {
         AuthPrincipal me = CurrentUser.get();
-        return ApiResponse.page(dispatches.forDriver(me.tenantId(), driver(me).id(), from, to, status, pageNumber, pageSize));
+        return ApiResponse.page(dispatches.forDriver(me.tenantId(), driver(me).id(), from, to, status, shiftId,
+                pageNumber, pageSize));
     }
 
     @GetMapping("/dispatches/{id}")
@@ -178,6 +191,10 @@ public class DriverAppController {
         return ApiResponse.ok(dispatches.decline(me, driver(me).id(), id, body == null ? null : body.reason()));
     }
 
+    /**
+     * Start Trip: needs an open shift (409 otherwise) and no other trip in progress. Reporting coverage starts now; a
+     * vendor trip already running on the vehicle is associated as a partial segment.
+     */
     @PostMapping("/dispatches/{id}/start")
     @PreAuthorize(APP + "hasAuthority('driver.app.work.execute')")
     public ApiResponse<DispatchRepository.Row> start(@PathVariable long id) {
@@ -185,11 +202,40 @@ public class DriverAppController {
         return ApiResponse.ok(dispatches.start(me, driver(me).id(), id));
     }
 
+    /**
+     * Complete Trip: the only way a dispatch becomes COMPLETED, also the answer to a detected arrival, and available
+     * without GPS. The shift stays open.
+     */
     @PostMapping("/dispatches/{id}/complete")
     @PreAuthorize(APP + "hasAuthority('driver.app.work.execute')")
     public ApiResponse<DispatchRepository.Row> complete(@PathVariable long id) {
         AuthPrincipal me = CurrentUser.get();
         return ApiResponse.ok(dispatches.complete(me, driver(me).id(), id));
+    }
+
+    /** Not yet: the answer to a detected arrival (arrivalStatus DETECTED); the trip stays IN_PROGRESS. */
+    @PostMapping("/dispatches/{id}/arrival/not-yet")
+    @PreAuthorize(APP + "hasAuthority('driver.app.work.execute')")
+    public ApiResponse<DispatchRepository.Row> arrivalNotYet(@PathVariable long id) {
+        AuthPrincipal me = CurrentUser.get();
+        return ApiResponse.ok(dispatches.arrivalNotYet(me, driver(me).id(), id));
+    }
+
+    /** Journey detail of an own dispatch: shift, vendor trip segments, stops, GPS route, alerts and summary. */
+    @GetMapping("/dispatches/{id}/journey")
+    @PreAuthorize(APP + "hasAuthority('driver.app.work.read')")
+    public ApiResponse<JourneyDto> journey(@PathVariable long id) {
+        AuthPrincipal me = CurrentUser.get();
+        return ApiResponse.ok(journeys.journeyForDriver(me.tenantId(), driver(me).id(), id));
+    }
+
+    /** The driver classifies a detected stop: CONFIRMED with category FOOD / FUEL / REST / OTHER, or REJECTED. */
+    @PutMapping("/dispatches/{id}/stops/{stopId}")
+    @PreAuthorize(APP + "hasAuthority('driver.app.work.execute')")
+    public ApiResponse<StopRow> classifyStop(@PathVariable long id, @PathVariable long stopId,
+                                             @Valid @RequestBody StopDecisionRequest body) {
+        AuthPrincipal me = CurrentUser.get();
+        return ApiResponse.ok(journeys.classifyStop(me, driver(me).id(), id, stopId, body));
     }
 
     /** Asks the fleet owner to give one of the driver's trips to another driver (toDriverId optional). */
@@ -203,6 +249,7 @@ public class DriverAppController {
 
     // ---- shifts -------------------------------------------------------------------------------------
 
+    /** The open shift with its dispatches, the active dispatch and any vendor trip already running on its vehicle. */
     @GetMapping("/shifts/current")
     @PreAuthorize(APP + "hasAuthority('driver.app.shift.read')")
     public ApiResponse<ShiftDto> currentShift() {
@@ -210,6 +257,7 @@ public class DriverAppController {
         return ApiResponse.ok(workforce.currentShift(me.tenantId(), driver(me).id()));
     }
 
+    /** Never refused because the vehicle is already moving; the response reports the running vendor trip. */
     @PostMapping("/shifts/start")
     @PreAuthorize(APP + "hasAuthority('driver.app.shift.start')")
     public ResponseEntity<ApiResponse<ShiftDto>> startShift(@Valid @RequestBody(required = false) ShiftStartRequest body) {
@@ -218,6 +266,7 @@ public class DriverAppController {
                 body == null ? new ShiftStartRequest(null, null, null, null, null) : body)));
     }
 
+    /** 409 while a dispatch of the driver is IN_PROGRESS (complete it first). */
     @PostMapping("/shifts/end")
     @PreAuthorize(APP + "hasAuthority('driver.app.shift.end')")
     public ApiResponse<ShiftDto> endShift(@Valid @RequestBody(required = false) ShiftEndRequest body) {
